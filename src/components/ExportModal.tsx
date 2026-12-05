@@ -1,0 +1,527 @@
+import { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  Film,
+  Loader2,
+  RotateCcw,
+  X,
+} from 'lucide-react';
+import { formatTimecode } from '../lib/timelineMath.ts';
+import type {
+  AspectFitMode,
+  BatchExportItemResult,
+  ExportAspectRatio,
+  ExportResult,
+  SplitSegmentInput,
+} from '../lib/types.ts';
+import { ASPECT_RATIO_OPTIONS } from './ExportSegmentsPanel.tsx';
+
+export interface SingleExportRequest {
+  aspectRatio: ExportAspectRatio;
+  aspectFit: AspectFitMode;
+  coverId?: string;
+}
+
+export interface BatchExportRequest {
+  aspectRatio: ExportAspectRatio;
+  aspectFit: AspectFitMode;
+  segments: SplitSegmentInput[];
+}
+
+interface ExportModalProps {
+  isOpen: boolean;
+  exportSegments: SplitSegmentInput[];
+  aspectRatio: ExportAspectRatio;
+  aspectFit: AspectFitMode;
+  isExporting: boolean;
+  exportError: string | null;
+  exportResult: (ExportResult & { previewUrl?: string }) | null;
+  batchResults: BatchExportItemResult[] | null;
+  onClose: () => void;
+  onRetryExport: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function fetchValidatedVideoBlob(
+  url: string,
+  expectedSize: number,
+  onProgress: (pct: number) => void,
+): Promise<Blob> {
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`下载请求失败（HTTP ${res.status}）`);
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    throw new Error('服务器返回了非视频响应，无法保存');
+  }
+
+  const headerLen = Number(res.headers.get('content-length') || 0);
+  const totalBytes = headerLen > 0 ? headerLen : expectedSize;
+
+  if (!res.body) {
+    const blob = await res.blob();
+    if (blob.size < 1024 && expectedSize >= 1024) {
+      throw new Error(`下载文件大小异常（仅 ${blob.size} 字节）`);
+    }
+    onProgress(100);
+    return new Blob([blob], { type: 'video/mp4' });
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.byteLength;
+      if (totalBytes > 0) {
+        onProgress(Math.min(99, Math.round((received / totalBytes) * 100)));
+      }
+    }
+  }
+
+  if (received === 0 || (expectedSize >= 32 * 1024 && received < expectedSize * 0.5)) {
+    throw new Error(
+      `下载数据不完整（预期 ${formatBytes(expectedSize)}，实际仅收到 ${formatBytes(received)}）`,
+    );
+  }
+
+  onProgress(100);
+  return new Blob(chunks as BlobPart[], { type: 'video/mp4' });
+}
+
+function triggerBlobDownload(blobUrl: string, fileName: string) {
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = fileName;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export function ExportModal({
+  isOpen,
+  exportSegments,
+  aspectRatio,
+  aspectFit,
+  isExporting,
+  exportError,
+  exportResult,
+  batchResults,
+  onClose,
+  onRetryExport,
+}: ExportModalProps) {
+  // Single download state
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadPct, setDownloadPct] = useState(0);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [readyBlobUrl, setReadyBlobUrl] = useState<string | null>(null);
+
+  // Batch download state
+  const [batchBlobUrls, setBatchBlobUrls] = useState<Record<string, string>>({});
+  const [batchDownloadingId, setBatchDownloadingId] = useState<string | null>(null);
+  const [isDownloadingAll, setIsDownloadingAll] = useState(false);
+
+  // Reset single download blob on new export result
+  useEffect(() => {
+    setIsDownloading(false);
+    setDownloadPct(0);
+    setDownloadError(null);
+    setReadyBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  }, [exportResult?.downloadUrl]);
+
+  // Reset batch blobs when batchResults changes
+  useEffect(() => {
+    setBatchDownloadingId(null);
+    setIsDownloadingAll(false);
+    setDownloadError(null);
+    setBatchBlobUrls((prev) => {
+      Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
+      return {};
+    });
+  }, [batchResults]);
+
+  useEffect(() => {
+    return () => {
+      if (readyBlobUrl) URL.revokeObjectURL(readyBlobUrl);
+    };
+  }, [readyBlobUrl]);
+
+  if (!isOpen) return null;
+
+  const handleSaveSingleVideo = async () => {
+    if (!exportResult) return;
+    if (readyBlobUrl) {
+      triggerBlobDownload(readyBlobUrl, exportResult.fileName);
+      return;
+    }
+    setIsDownloading(true);
+    setDownloadPct(0);
+    setDownloadError(null);
+    try {
+      let blob: Blob;
+      try {
+        blob = await fetchValidatedVideoBlob(
+          exportResult.downloadUrl,
+          exportResult.fileSize,
+          setDownloadPct,
+        );
+      } catch (primaryErr) {
+        if (exportResult.previewUrl && exportResult.previewUrl !== exportResult.downloadUrl) {
+          blob = await fetchValidatedVideoBlob(
+            exportResult.previewUrl,
+            exportResult.fileSize,
+            setDownloadPct,
+          );
+        } else {
+          throw primaryErr;
+        }
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      setReadyBlobUrl(blobUrl);
+      triggerBlobDownload(blobUrl, exportResult.fileName);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : '保存视频文件失败，请重试');
+    } finally {
+      setIsDownloading(false);
+    }
+  };
+
+  const handleSaveBatchItem = async (item: BatchExportItemResult) => {
+    const existing = batchBlobUrls[item.id];
+    if (existing) {
+      triggerBlobDownload(existing, item.fileName);
+      return;
+    }
+    setBatchDownloadingId(item.id);
+    setDownloadError(null);
+    try {
+      let blob: Blob;
+      try {
+        blob = await fetchValidatedVideoBlob(item.downloadUrl, item.fileSize, () => {});
+      } catch (primaryErr) {
+        if (item.previewUrl && item.previewUrl !== item.downloadUrl) {
+          blob = await fetchValidatedVideoBlob(item.previewUrl, item.fileSize, () => {});
+        } else {
+          throw primaryErr;
+        }
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      setBatchBlobUrls((prev) => ({ ...prev, [item.id]: blobUrl }));
+      triggerBlobDownload(blobUrl, item.fileName);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : `保存「${item.fileName}」失败`);
+    } finally {
+      setBatchDownloadingId(null);
+    }
+  };
+
+  const handleSaveAllBatch = async () => {
+    if (!batchResults || batchResults.length === 0) return;
+    setIsDownloadingAll(true);
+    for (const item of batchResults) {
+      await handleSaveBatchItem(item);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    setIsDownloadingAll(false);
+  };
+
+  const ratioLabel = ASPECT_RATIO_OPTIONS.find((a) => a.value === aspectRatio)?.label ?? '原比例';
+  const isMulti = exportSegments.length > 1;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="export-modal-title"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+    >
+      <div
+        className={`w-full ${
+          batchResults ? 'max-w-2xl' : 'max-w-xl'
+        } max-h-[90vh] rounded-xl border border-[#2A313E] bg-[#151820] shadow-2xl flex flex-col overflow-hidden`}
+      >
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-[#242A36] flex items-center justify-between shrink-0">
+          <h2 id="export-modal-title" className="font-display text-base font-semibold text-[#F8FAFC]">
+            {isMulti ? `导出与保存 (${exportSegments.length} 个视频)` : '导出并保存处理后的视频'}
+          </h2>
+          <button
+            type="button"
+            aria-label="关闭导出窗口"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-[#8894A8] hover:text-white hover:bg-[#222834] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-6 space-y-5 overflow-y-auto flex-1 min-h-0">
+          {isExporting && (
+            <div className="py-12 flex flex-col items-center text-center">
+              <Loader2 className="w-8 h-8 text-sky-400 animate-spin mb-4" aria-hidden="true" />
+              <p className="text-sm font-medium text-[#F1F5F9] mb-1">
+                {isMulti
+                  ? `正在分割并生成 ${exportSegments.length} 个视频…`
+                  : '正在处理视频并完整封装输出…'}
+              </p>
+              <p className="text-xs text-[#8894A8]">
+                正在同步应用语音模糊/剪除、统一比例（{ratioLabel}
+                {aspectRatio !== 'original' ? ` · ${aspectFit === 'contain' ? '黑边保留' : '裁剪铺满'}` : ''}
+                ）与分段封面，请稍候
+              </p>
+            </div>
+          )}
+
+          {!isExporting && exportError && (
+            <div className="space-y-4">
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+              >
+                {exportError}
+              </div>
+              <div className="flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-lg border border-[#2B3240] text-xs font-medium text-[#CBD5E1] hover:bg-[#1E232E] cursor-pointer"
+                >
+                  返回修改设置
+                </button>
+                <button
+                  type="button"
+                  onClick={onRetryExport}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  重新生成
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Single Video Result */}
+          {!isExporting && exportResult && (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="text-xs font-semibold text-emerald-200">
+                    视频处理完成，可预览并下载保存
+                  </p>
+                  <p className="text-xs text-emerald-100/80 mt-1">{exportResult.summary}</p>
+                </div>
+              </div>
+
+              {exportResult.previewUrl && (
+                <div className="rounded-lg overflow-hidden border border-[#272D39] bg-black">
+                  <video
+                    src={exportResult.previewUrl}
+                    controls
+                    playsInline
+                    className="w-full max-h-[240px] object-contain"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
+                <span className="truncate max-w-[260px] text-[#E2E8F0]">{exportResult.fileName}</span>
+                <div className="flex items-center gap-2 font-mono tabular-nums">
+                  <span>{formatTimecode(exportResult.duration)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatBytes(exportResult.fileSize)}</span>
+                </div>
+              </div>
+
+              {downloadError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200"
+                >
+                  {downloadError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-lg border border-[#2B3240] text-xs font-medium text-[#CBD5E1] hover:bg-[#1E232E] transition-colors cursor-pointer"
+                >
+                  关闭
+                </button>
+
+                {readyBlobUrl ? (
+                  <a
+                    href={readyBlobUrl}
+                    download={exportResult.fileName}
+                    className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    点击保存 MP4 ({formatBytes(exportResult.fileSize)})
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isDownloading}
+                    onClick={() => void handleSaveSingleVideo()}
+                    className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    {isDownloading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        正在校验并保存 ({downloadPct}%)…
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        下载保存 MP4
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Batch Split Export Results */}
+          {!isExporting && batchResults && batchResults.length > 0 && (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="text-xs font-semibold text-emerald-200">
+                    批量分割处理完成，共生成 {batchResults.length} 个视频
+                  </p>
+                  <p className="text-xs text-emerald-100/80 mt-1">
+                    统一比例：{ratioLabel} · 已自动保留各段内语音模糊/消音与对应封面
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
+                {batchResults.map((item, idx) => {
+                  const cachedUrl = batchBlobUrls[item.id];
+                  const isBusy = batchDownloadingId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-lg border border-[#262C38] bg-[#101319] p-3 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className="w-16 h-12 rounded bg-black border border-[#272D39] overflow-hidden shrink-0 flex items-center justify-center">
+                          {item.coverPreviewUrl ? (
+                            <img
+                              src={item.coverPreviewUrl}
+                              alt={`${item.title} 封面`}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : item.previewUrl ? (
+                            <video
+                              src={item.previewUrl}
+                              muted
+                              playsInline
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Film className="w-4 h-4 text-[#64748B]" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-[#F1F5F9] truncate">
+                            #{idx + 1} · {item.fileName}
+                          </div>
+                          <div className="text-[11px] text-[#8894A8] font-mono tabular-nums mt-0.5">
+                            {formatTimecode(item.duration)} · {formatBytes(item.fileSize)}
+                          </div>
+                        </div>
+                      </div>
+
+                      {cachedUrl ? (
+                        <a
+                          href={cachedUrl}
+                          download={item.fileName}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          保存 ({formatBytes(item.fileSize)})
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy || isDownloadingAll}
+                          onClick={() => void handleSaveBatchItem(item)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1D2432] border border-sky-500/40 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          下载保存
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {downloadError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200"
+                >
+                  {downloadError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-lg border border-[#2B3240] text-xs font-medium text-[#CBD5E1] hover:bg-[#1E232E] transition-colors cursor-pointer"
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  disabled={isDownloadingAll}
+                  onClick={() => void handleSaveAllBatch()}
+                  className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {isDownloadingAll ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      正在保存全部视频…
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      一键保存全部 ({batchResults.length} 个)
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

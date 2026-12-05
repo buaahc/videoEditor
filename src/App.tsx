@@ -1,0 +1,1649 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { DropzoneView } from './components/DropzoneView.tsx';
+import {
+  ExportModal,
+  type BatchExportRequest,
+  type SingleExportRequest,
+} from './components/ExportModal.tsx';
+import { ExportSegmentsPanel } from './components/ExportSegmentsPanel.tsx';
+import { InspectorPanel } from './components/InspectorPanel.tsx';
+import { SaveProjectModal, type SaveProjectResultInfo } from './components/SaveProjectModal.tsx';
+import { TimelinePanel } from './components/TimelinePanel.tsx';
+import { TopBar } from './components/TopBar.tsx';
+import { TranscriptPanel } from './components/TranscriptPanel.tsx';
+import { VideoMonitor } from './components/VideoMonitor.tsx';
+import { useProcessedAudio } from './hooks/useProcessedAudio.ts';
+import {
+  buildProjectFileName,
+  decodeProjectFile,
+  encodeProjectFile,
+  formatProjectVideoPath,
+  isProjectFileName,
+  PROJECT_FILE_EXTENSION,
+  reconcileProjectForDuration,
+  serializeProjectFile,
+  type VoiceBlurProjectFile,
+} from './lib/projectFile.ts';
+import { appendSplitSegment, clampRegion, roundTime } from './lib/timelineMath.ts';
+import type {
+  AspectFitMode,
+  AudioRegion,
+  BatchExportItemResult,
+  EditMode,
+  ExportAspectRatio,
+  ExportResult,
+  SplitSegmentInput,
+  TranscriptSegment,
+  VideoProbeInfo,
+} from './lib/types.ts';
+import { extractWaveformFromUrl } from './lib/waveform.ts';
+
+function createId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `r-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function parseJsonSafe<T>(res: Response, fallbackMsg: string): Promise<T> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    if (res.status === 413) {
+      throw new Error('单次请求体积超出限制（HTTP 413），请重试');
+    }
+    throw new Error(`${fallbackMsg}（HTTP ${res.status}）`);
+  }
+}
+
+async function encodeCoverImageToJson(file: File): Promise<{
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+}> {
+  if (
+    file.size <= 1.8 * 1024 * 1024 &&
+    (file.type === 'image/png' || file.type === 'image/jpeg')
+  ) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取封面图片失败'));
+      reader.readAsDataURL(file);
+    });
+    return {
+      fileName: file.name,
+      mimeType: file.type,
+      dataBase64: dataUrl,
+    };
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法读取该图片文件，请选择有效的 PNG/JPG/WebP 图片'));
+      el.src = objectUrl;
+    });
+
+    const maxEdge = 1920;
+    const scale = Math.min(1, maxEdge / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('浏览器画布初始化失败');
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+
+    let outMime = 'image/png';
+    let dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl.length > 2.5 * 1024 * 1024) {
+      outMime = 'image/jpeg';
+      dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    }
+
+    return {
+      fileName: file.name,
+      mimeType: outMime,
+      dataBase64: dataUrl,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function fetchImageUrlAsDataUrl(
+  url: string,
+): Promise<{ dataUrl: string; mimeType: string } | null> {
+  try {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob.type.startsWith('image/')) return null;
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取封面图片失败'));
+      reader.readAsDataURL(blob);
+    });
+    return { dataUrl, mimeType: blob.type || 'image/png' };
+  } catch {
+    return null;
+  }
+}
+
+const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2MB per chunk (well under 32MB proxy limit)
+
+export default function App() {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const projectInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingProjectRef = useRef<VoiceBlurProjectFile | null>(null);
+
+  const [probe, setProbe] = useState<VideoProbeInfo | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [peaks, setPeaks] = useState<number[]>([]);
+  const [transcript, setTranscript] = useState<TranscriptSegment[]>([]);
+  const [regions, setRegions] = useState<AudioRegion[]>([]);
+  const [history, setHistory] = useState<AudioRegion[][]>([]);
+  const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null);
+  const [draftRange, setDraftRange] = useState<{ start: number; end: number } | null>(null);
+  const [inPoint, setInPoint] = useState<number | null>(null);
+  const [outPoint, setOutPoint] = useState<number | null>(null);
+
+  const rangePlaybackRef = useRef<{ start: number; end: number } | null>(null);
+  const [isRangePlaying, setIsRangePlaying] = useState(false);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [previewProcessed, setPreviewProcessed] = useState(true);
+
+  const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState('');
+  const [mediaError, setMediaError] = useState<string | null>(null);
+
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribeError, setTranscribeError] = useState<string | null>(null);
+
+  const [isExportOpen, setIsExportOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<
+    (ExportResult & { previewUrl?: string }) | null
+  >(null);
+  const [batchResults, setBatchResults] = useState<BatchExportItemResult[] | null>(null);
+
+  // Main-UI multi-video split & cover configuration (defaults to 1 video: 视频0)
+  const [exportSegments, setExportSegments] = useState<SplitSegmentInput[]>([]);
+  const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>('original');
+  const [aspectFit, setAspectFit] = useState<AspectFitMode>('contain');
+  const [coverBusyId, setCoverBusyId] = useState<string | null>(null);
+  const [coverError, setCoverError] = useState<string | null>(null);
+
+  // Project save/load state
+  const [pendingProject, setPendingProject] = useState<VoiceBlurProjectFile | null>(null);
+  const [pendingVideoLoadError, setPendingVideoLoadError] = useState<string | null>(null);
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [isSaveProjectOpen, setIsSaveProjectOpen] = useState(false);
+  const [saveFallbackReason, setSaveFallbackReason] = useState<string | null>(null);
+  const [projectNotice, setProjectNotice] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  pendingProjectRef.current = pendingProject;
+
+  useEffect(() => {
+    if (!projectNotice) return;
+    const timer = window.setTimeout(() => setProjectNotice(null), 5500);
+    return () => window.clearTimeout(timer);
+  }, [projectNotice]);
+
+  useProcessedAudio(videoRef, videoUrl, regions, previewProcessed, isPlaying, isRangePlaying);
+
+  const commitRegions = useCallback(
+    (updater: (prev: AudioRegion[]) => AudioRegion[]) => {
+      setRegions((prev) => {
+        setHistory((h) => [...h.slice(-24), prev]);
+        return updater(prev);
+      });
+    },
+    [],
+  );
+
+  const handleUndo = useCallback(() => {
+    setHistory((h) => {
+      if (h.length === 0) return h;
+      const previous = h[h.length - 1];
+      setRegions(previous);
+      const last = previous[previous.length - 1] ?? null;
+      setSelectedRegionId(last?.id ?? null);
+      setInPoint(last ? last.start : null);
+      setOutPoint(last ? last.end : null);
+      setDraftRange(null);
+      return h.slice(0, -1);
+    });
+  }, []);
+
+  const stopRangePlayback = useCallback(() => {
+    rangePlaybackRef.current = null;
+    setIsRangePlaying(false);
+  }, []);
+
+  const resetProjectState = useCallback(() => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    rangePlaybackRef.current = null;
+    setIsRangePlaying(false);
+    setRegions([]);
+    setHistory([]);
+    setTranscript([]);
+    setSelectedRegionId(null);
+    setDraftRange(null);
+    setInPoint(null);
+    setOutPoint(null);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setTranscribeError(null);
+    setExportError(null);
+    setExportResult(null);
+    setBatchResults(null);
+    setExportSegments([]);
+    setCoverBusyId(null);
+    setCoverError(null);
+  }, []);
+
+  const rehydrateSegmentCovers = useCallback(async (segments: SplitSegmentInput[]) => {
+    const withEmbedded = segments.filter((s) => s.coverDataUrl && !s.coverId);
+    if (withEmbedded.length === 0) return;
+
+    for (const seg of withEmbedded) {
+      if (!seg.coverDataUrl) continue;
+      try {
+        const res = await fetch('/api/media/upload-cover-json', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            fileName: seg.coverName || `${seg.title}_cover.png`,
+            mimeType: seg.coverMimeType || 'image/png',
+            dataBase64: seg.coverDataUrl,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          coverId?: string;
+          coverName?: string;
+          coverPreviewUrl?: string;
+          error?: string;
+        }>(res, '恢复封面图失败');
+        if (res.ok && data.coverId && data.coverPreviewUrl) {
+          setExportSegments((prev) =>
+            prev.map((item) =>
+              item.id === seg.id
+                ? {
+                    ...item,
+                    coverId: data.coverId,
+                    coverPreviewUrl: data.coverPreviewUrl,
+                    coverName: data.coverName || item.coverName,
+                  }
+                : item,
+            ),
+          );
+        }
+      } catch {
+        // Keep coverDataUrl preview intact even if re-upload fails transiently
+      }
+    }
+  }, []);
+
+  const applyProjectToLoadedVideo = useCallback(
+    (
+      project: VoiceBlurProjectFile,
+      targetProbe: VideoProbeInfo,
+      fallbackTranscript?: TranscriptSegment[],
+      autoLoadedVideo = false,
+    ) => {
+      const reconciled = reconcileProjectForDuration(project, targetProbe.duration);
+      setRegions(reconciled.regions);
+      setHistory([]);
+      if (reconciled.transcript.length > 0) {
+        setTranscript(reconciled.transcript);
+      } else if (fallbackTranscript) {
+        setTranscript(fallbackTranscript);
+      }
+      setAspectRatio(reconciled.aspectRatio);
+      setAspectFit(reconciled.aspectFit);
+      setExportSegments(reconciled.exportSegments);
+      setDraftRange(null);
+
+      const firstRegion = reconciled.regions[0] ?? null;
+      setSelectedRegionId(firstRegion?.id ?? null);
+      setInPoint(firstRegion ? firstRegion.start : null);
+      setOutPoint(firstRegion ? firstRegion.end : null);
+
+      void rehydrateSegmentCovers(reconciled.exportSegments);
+
+      const mismatchNote = reconciled.durationMismatch
+        ? '（检测到当前视频与工程记录时长略有差异，已自动校准时间范围）'
+        : '';
+      const prefix = autoLoadedVideo ? '已自动读取原视频并导入工程' : '已导入工程';
+      setProjectNotice({
+        kind: 'success',
+        text: `${prefix}：恢复 ${reconciled.regions.length} 处语音标记、${reconciled.exportSegments.length} 个导出分段${mismatchNote}`,
+      });
+    },
+    [rehydrateSegmentCovers],
+  );
+
+  const handleLoadDemo = useCallback(
+    async (projectToApply?: VoiceBlurProjectFile) => {
+      setIsLoadingMedia(true);
+      setLoadingMessage('正在加载示例视频并解析音频波形…');
+      setMediaError(null);
+      resetProjectState();
+
+      try {
+        const res = await fetch('/api/media/probe-demo', { method: 'POST' });
+        const data = await parseJsonSafe<{
+          probe?: VideoProbeInfo;
+          videoUrl?: string;
+          transcript?: TranscriptSegment[];
+          error?: string;
+        }>(res, '加载示例视频失败');
+        if (!res.ok || !data.probe || !data.videoUrl) {
+          throw new Error(data.error || '加载示例视频失败');
+        }
+
+        const wave = await extractWaveformFromUrl(data.videoUrl);
+        const activeProject = projectToApply ?? pendingProjectRef.current;
+        const resolvedProbe: VideoProbeInfo = {
+          ...data.probe,
+          localPath:
+            activeProject?.sourceVideo.filePath || data.probe.localPath || data.probe.fileName,
+        };
+        setProbe(resolvedProbe);
+        setVideoUrl(data.videoUrl);
+        setPeaks(wave.peaks);
+
+        if (activeProject) {
+          setPendingProject(null);
+          setPendingVideoLoadError(null);
+          applyProjectToLoadedVideo(
+            activeProject,
+            resolvedProbe,
+            data.transcript || [],
+            Boolean(projectToApply),
+          );
+        } else {
+          setTranscript(data.transcript || []);
+          setExportSegments([
+            {
+              id: createId(),
+              title: '视频0',
+              start: 0,
+              end: Math.max(0.1, roundTime(data.probe.duration)),
+            },
+          ]);
+        }
+      } catch (err) {
+        setMediaError(err instanceof Error ? err.message : '加载示例视频失败');
+      } finally {
+        setIsLoadingMedia(false);
+      }
+    },
+    [applyProjectToLoadedVideo, resetProjectState],
+  );
+
+  const handleFileSelected = useCallback(
+    async (file: File) => {
+      setIsLoadingMedia(true);
+      setLoadingMessage(`正在准备上传「${file.name}」…`);
+      setMediaError(null);
+      setProbe(null);
+      setVideoUrl(null);
+      resetProjectState();
+
+      const localUrl = URL.createObjectURL(file);
+      objectUrlRef.current = localUrl;
+
+      try {
+        const waveformPromise = extractWaveformFromUrl(localUrl);
+
+        // 1. Initialize chunked upload session
+        const initRes = await fetch('/api/media/upload/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileName: file.name, fileSize: file.size }),
+        });
+        const initData = await parseJsonSafe<{ uploadId?: string; error?: string }>(
+          initRes,
+          '初始化上传失败',
+        );
+        if (!initRes.ok || !initData.uploadId) {
+          throw new Error(initData.error || '初始化上传失败');
+        }
+
+        // 2. Upload 2MB raw chunks sequentially (avoids 32MB Nginx/Cloud Run request limit)
+        const uploadId = initData.uploadId;
+        const totalBytes = Math.max(1, file.size);
+        let offset = 0;
+        while (offset < file.size) {
+          const end = Math.min(file.size, offset + UPLOAD_CHUNK_BYTES);
+          const chunk = file.slice(offset, end);
+          const pct = Math.min(99, Math.round((end / totalBytes) * 100));
+          setLoadingMessage(`正在上传「${file.name}」(${pct}%)…`);
+
+          const chunkRes = await fetch(`/api/media/upload/chunk/${uploadId}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: chunk,
+          });
+          const chunkData = await parseJsonSafe<{ receivedBytes?: number; error?: string }>(
+            chunkRes,
+            '分片上传失败',
+          );
+          if (!chunkRes.ok) {
+            throw new Error(chunkData.error || '分片上传失败');
+          }
+          offset = end;
+        }
+
+        // 3. Finalize & ffprobe video
+        setLoadingMessage(`正在解析「${file.name}」音视频流…`);
+        const finishRes = await fetch(`/api/media/upload/finish/${uploadId}`, {
+          method: 'POST',
+        });
+        const data = await parseJsonSafe<{
+          probe?: VideoProbeInfo;
+          videoUrl?: string;
+          error?: string;
+        }>(finishRes, '解析视频信息失败');
+
+        if (!finishRes.ok || !data.probe) {
+          throw new Error(data.error || '视频解析失败');
+        }
+
+        const wave = await waveformPromise;
+        const activePending = pendingProjectRef.current;
+        const detectedPath =
+          (file as File & { path?: string }).path || file.webkitRelativePath || file.name;
+        const pendingHasDetailedPath =
+          Boolean(activePending?.sourceVideo.filePath) &&
+          (/[\\/]/.test(activePending!.sourceVideo.filePath) ||
+            activePending!.sourceVideo.filePath !== activePending!.sourceVideo.fileName);
+        const resolvedLocalPath =
+          pendingHasDetailedPath && detectedPath === file.name
+            ? activePending!.sourceVideo.filePath
+            : detectedPath;
+
+        const enrichedProbe: VideoProbeInfo = {
+          ...data.probe,
+          localPath: resolvedLocalPath,
+        };
+        setProbe(enrichedProbe);
+        setVideoUrl(localUrl);
+        setPeaks(wave.peaks);
+
+        if (activePending) {
+          setPendingProject(null);
+          setPendingVideoLoadError(null);
+          applyProjectToLoadedVideo(activePending, enrichedProbe);
+        } else {
+          setExportSegments([
+            {
+              id: createId(),
+              title: '视频0',
+              start: 0,
+              end: Math.max(0.1, roundTime(data.probe.duration)),
+            },
+          ]);
+        }
+      } catch (err) {
+        URL.revokeObjectURL(localUrl);
+        objectUrlRef.current = null;
+        setProbe(null);
+        setVideoUrl(null);
+        setMediaError(err instanceof Error ? err.message : '导入视频失败');
+      } finally {
+        setIsLoadingMedia(false);
+      }
+    },
+    [applyProjectToLoadedVideo, resetProjectState],
+  );
+
+  // Support ?autostart=1 for immediate demo studio launch
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') {
+      void handleLoadDemo();
+    }
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
+  }, [handleLoadDemo]);
+
+  const seekTo = useCallback(
+    (time: number) => {
+      stopRangePlayback();
+      const clamped = Math.max(0, Math.min(probe?.duration || 0, time));
+      if (videoRef.current) {
+        videoRef.current.currentTime = clamped;
+      }
+      setCurrentTime(clamped);
+    },
+    [probe?.duration, stopRangePlayback],
+  );
+
+  const togglePlay = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    stopRangePlayback();
+    if (videoEl.paused) {
+      videoEl.play().catch(() => {});
+    } else {
+      videoEl.pause();
+    }
+  }, [stopRangePlayback]);
+
+  const stepTime = useCallback(
+    (delta: number) => {
+      const current = videoRef.current ? videoRef.current.currentTime : currentTime;
+      seekTo(current + delta);
+    },
+    [currentTime, seekTo],
+  );
+
+  const playRange = useCallback(
+    (rawStart: number, rawEnd: number) => {
+      const videoEl = videoRef.current;
+      if (!videoEl || !probe) return;
+      const { start, end } = clampRegion(rawStart, rawEnd, probe.duration, 0.05);
+      rangePlaybackRef.current = { start, end };
+      setIsRangePlaying(true);
+      videoEl.currentTime = start;
+      setCurrentTime(start);
+      videoEl.play().catch(() => {
+        rangePlaybackRef.current = null;
+        setIsRangePlaying(false);
+      });
+    },
+    [probe],
+  );
+
+  useEffect(() => {
+    if (!isPlaying || !isRangePlaying) return;
+    let rafId = 0;
+
+    const checkRangeEnd = () => {
+      const videoEl = videoRef.current;
+      const range = rangePlaybackRef.current;
+      if (!videoEl || !range) return;
+
+      if (videoEl.currentTime >= range.end - 0.015 || videoEl.ended) {
+        videoEl.pause();
+        videoEl.currentTime = range.end;
+        setCurrentTime(range.end);
+        rangePlaybackRef.current = null;
+        setIsRangePlaying(false);
+        return;
+      }
+      setCurrentTime(videoEl.currentTime);
+      rafId = requestAnimationFrame(checkRangeEnd);
+    };
+
+    rafId = requestAnimationFrame(checkRangeEnd);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying, isRangePlaying]);
+
+  const selectedRegion = useMemo(
+    () => regions.find((r) => r.id === selectedRegionId) ?? null,
+    [regions, selectedRegionId],
+  );
+
+  const addRegion = useCallback(
+    (rawStart: number, rawEnd: number, mode: EditMode, label?: string, source: 'manual' | 'ai' = 'manual') => {
+      if (!probe) return;
+      const { start, end } = clampRegion(rawStart, rawEnd, probe.duration, 0.08);
+      const defaultLabel =
+        mode === 'cut'
+          ? '剪除片段'
+          : mode === 'beep'
+            ? '哔声消音'
+            : mode === 'mute'
+              ? '局部静音'
+              : mode === 'bypass'
+                ? '原样保留'
+                : '模糊语音';
+      const newRegion: AudioRegion = {
+        id: createId(),
+        start,
+        end,
+        mode,
+        label: label || defaultLabel,
+        intensity: 0.85,
+        fadeMs: 25,
+        source,
+      };
+      commitRegions((prev) => [...prev, newRegion].sort((a, b) => a.start - b.start));
+      setSelectedRegionId(newRegion.id);
+      setDraftRange(null);
+      setInPoint(newRegion.start);
+      setOutPoint(newRegion.end);
+    },
+    [commitRegions, probe],
+  );
+
+  const handleUpdateRegion = useCallback(
+    (id: string, patch: Partial<AudioRegion>) => {
+      setRegions((prev) =>
+        prev.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      );
+      if (id === selectedRegionId) {
+        if (patch.start !== undefined) setInPoint(patch.start);
+        if (patch.end !== undefined) setOutPoint(patch.end);
+      }
+    },
+    [selectedRegionId],
+  );
+
+  const handleSelectRegion = useCallback(
+    (id: string | null) => {
+      setSelectedRegionId(id);
+      if (id) {
+        const found = regions.find((r) => r.id === id);
+        if (found) {
+          setDraftRange(null);
+          setInPoint(found.start);
+          setOutPoint(found.end);
+        }
+      }
+    },
+    [regions],
+  );
+
+  const handleDeleteRegion = useCallback(
+    (id: string) => {
+      commitRegions((prev) => prev.filter((r) => r.id !== id));
+      if (selectedRegionId === id) {
+        setSelectedRegionId(null);
+        setInPoint(null);
+        setOutPoint(null);
+      }
+    },
+    [commitRegions, selectedRegionId],
+  );
+
+  const handleSetInPoint = useCallback(() => {
+    const t = Math.round(currentTime * 100) / 100;
+    if (selectedRegion) {
+      if (t < selectedRegion.end - 0.05) {
+        handleUpdateRegion(selectedRegion.id, { start: t });
+        setDraftRange(null);
+        return;
+      }
+      setSelectedRegionId(null);
+      setInPoint(t);
+      setOutPoint(null);
+      setDraftRange(null);
+      return;
+    }
+    const resolvedEnd = outPoint ?? draftRange?.end ?? null;
+    setInPoint(t);
+    if (resolvedEnd !== null && resolvedEnd > t && probe) {
+      setDraftRange(clampRegion(t, resolvedEnd, probe.duration, 0.05));
+    } else {
+      setDraftRange(null);
+    }
+  }, [currentTime, draftRange?.end, handleUpdateRegion, outPoint, probe, selectedRegion]);
+
+  const handleSetOutPoint = useCallback(() => {
+    const t = Math.round(currentTime * 100) / 100;
+    if (selectedRegion) {
+      if (t > selectedRegion.start + 0.05) {
+        handleUpdateRegion(selectedRegion.id, { end: t });
+        setDraftRange(null);
+        return;
+      }
+      setSelectedRegionId(null);
+      setInPoint(null);
+      setOutPoint(t);
+      setDraftRange(null);
+      return;
+    }
+    const resolvedStart = inPoint ?? draftRange?.start ?? null;
+    setOutPoint(t);
+    if (resolvedStart !== null && t > resolvedStart && probe) {
+      setDraftRange(clampRegion(resolvedStart, t, probe.duration, 0.05));
+    } else {
+      setDraftRange(null);
+    }
+  }, [currentTime, draftRange?.start, handleUpdateRegion, inPoint, probe, selectedRegion]);
+
+  const handleChangeInPoint = useCallback(
+    (next: number | null) => {
+      if (selectedRegion) {
+        if (next === null) return;
+        const clampedStart = Math.max(0, Math.min(selectedRegion.end - 0.05, next));
+        handleUpdateRegion(selectedRegion.id, { start: clampedStart });
+        seekTo(clampedStart);
+        setDraftRange(null);
+        return;
+      }
+      const resolvedEnd = outPoint ?? draftRange?.end ?? null;
+      setInPoint(next);
+      if (next !== null) {
+        seekTo(next);
+        if (resolvedEnd !== null && resolvedEnd > next && probe) {
+          setDraftRange(clampRegion(next, resolvedEnd, probe.duration, 0.05));
+          return;
+        }
+      }
+      setDraftRange(null);
+    },
+    [draftRange?.end, handleUpdateRegion, outPoint, probe, seekTo, selectedRegion],
+  );
+
+  const handleChangeOutPoint = useCallback(
+    (next: number | null) => {
+      if (selectedRegion) {
+        if (next === null) return;
+        const maxDur = probe?.duration ?? next;
+        const clampedEnd = Math.min(maxDur, Math.max(selectedRegion.start + 0.05, next));
+        handleUpdateRegion(selectedRegion.id, { end: clampedEnd });
+        seekTo(clampedEnd);
+        setDraftRange(null);
+        return;
+      }
+      const resolvedStart = inPoint ?? draftRange?.start ?? null;
+      setOutPoint(next);
+      if (next !== null) {
+        seekTo(next);
+        if (resolvedStart !== null && next > resolvedStart && probe) {
+          setDraftRange(clampRegion(resolvedStart, next, probe.duration, 0.05));
+          return;
+        }
+      }
+      setDraftRange(null);
+    },
+    [draftRange?.start, handleUpdateRegion, inPoint, probe, seekTo, selectedRegion],
+  );
+
+  const handleTimelineDraftRange = useCallback(
+    (range: { start: number; end: number } | null) => {
+      setDraftRange(range);
+      if (range) {
+        setInPoint(range.start);
+        setOutPoint(range.end);
+      } else {
+        setInPoint(null);
+        setOutPoint(null);
+      }
+    },
+    [],
+  );
+
+  const handlePlayInOutRange = useCallback(() => {
+    if (isRangePlaying) {
+      if (videoRef.current && !videoRef.current.paused) {
+        videoRef.current.pause();
+      }
+      stopRangePlayback();
+      return;
+    }
+    const start = inPoint ?? draftRange?.start ?? null;
+    const end = outPoint ?? draftRange?.end ?? null;
+    if (start !== null && end !== null && end > start + 0.01) {
+      playRange(start, end);
+    }
+  }, [draftRange, inPoint, isRangePlaying, outPoint, playRange, stopRangePlayback]);
+
+  const handleQuickMarkAtPlayhead = useCallback(
+    (mode: EditMode) => {
+      if (!probe) return;
+      if (selectedRegion) {
+        handleUpdateRegion(selectedRegion.id, { mode });
+        return;
+      }
+      const startCandidate = inPoint ?? draftRange?.start ?? null;
+      const endCandidate = outPoint ?? draftRange?.end ?? null;
+      if (
+        startCandidate !== null &&
+        endCandidate !== null &&
+        endCandidate > startCandidate + 0.01
+      ) {
+        addRegion(startCandidate, endCandidate, mode);
+        return;
+      }
+      const start = Math.max(0, currentTime);
+      const end = Math.min(probe.duration, start + 1.5);
+      addRegion(start, end, mode);
+    },
+    [addRegion, currentTime, draftRange, handleUpdateRegion, inPoint, outPoint, probe, selectedRegion],
+  );
+
+  const handleRunTranscribe = useCallback(async () => {
+    if (!probe) return;
+    setIsTranscribing(true);
+    setTranscribeError(null);
+    try {
+      const res = await fetch('/api/media/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileId: probe.fileId }),
+      });
+      const data = await parseJsonSafe<{
+        segments?: TranscriptSegment[];
+        error?: string;
+      }>(res, '语音识别失败');
+      if (!res.ok) {
+        throw new Error(data.error || '语音识别失败');
+      }
+      setTranscript(data.segments || []);
+    } catch (err) {
+      setTranscribeError(err instanceof Error ? err.message : '语音识别失败');
+    } finally {
+      setIsTranscribing(false);
+    }
+  }, [probe]);
+
+  const handleAddRegionFromSegment = useCallback(
+    (seg: TranscriptSegment, mode: EditMode) => {
+      const cleanLabel = seg.text.split('（')[0].trim().slice(0, 24) || seg.text.slice(0, 24);
+      addRegion(seg.start, seg.end, mode, cleanLabel, 'ai');
+      seekTo(seg.start);
+    },
+    [addRegion, seekTo],
+  );
+
+  const handleAddAllMatches = useCallback(
+    (matches: TranscriptSegment[], mode: EditMode, label: string) => {
+      if (!probe || matches.length === 0) return;
+      const additions: AudioRegion[] = matches.map((seg) => {
+        const clamped = clampRegion(seg.start, seg.end, probe.duration, 0.08);
+        return {
+          id: createId(),
+          start: clamped.start,
+          end: clamped.end,
+          mode,
+          label,
+          intensity: 0.85,
+          fadeMs: 25,
+          source: 'ai',
+        };
+      });
+      commitRegions((prev) => [...prev, ...additions].sort((a, b) => a.start - b.start));
+      setSelectedRegionId(additions[0].id);
+      setDraftRange(null);
+      setInPoint(additions[0].start);
+      setOutPoint(additions[0].end);
+      seekTo(additions[0].start);
+    },
+    [commitRegions, probe, seekTo],
+  );
+
+  const handleStartExport = useCallback(
+    async (options: SingleExportRequest) => {
+      if (!probe) return;
+      setIsExporting(true);
+      setExportError(null);
+      setExportResult(null);
+      setBatchResults(null);
+
+      try {
+        const res = await fetch('/api/media/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileId: probe.fileId,
+            regions,
+            aspectRatio: options.aspectRatio,
+            aspectFit: options.aspectFit,
+            coverId: options.coverId,
+          }),
+        });
+        const data = await parseJsonSafe<
+          ExportResult & {
+            previewUrl?: string;
+            error?: string;
+          }
+        >(res, '导出处理失败');
+        if (!res.ok) {
+          throw new Error(data.error || '导出处理失败');
+        }
+        setExportResult(data);
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : '导出失败');
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [probe, regions],
+  );
+
+  const handleStartBatchExport = useCallback(
+    async (options: BatchExportRequest) => {
+      if (!probe) return;
+      setIsExporting(true);
+      setExportError(null);
+      setExportResult(null);
+      setBatchResults(null);
+
+      try {
+        const res = await fetch('/api/media/export-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileId: probe.fileId,
+            regions,
+            aspectRatio: options.aspectRatio,
+            aspectFit: options.aspectFit,
+            segments: options.segments,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          items?: BatchExportItemResult[];
+          error?: string;
+        }>(res, '批量分割导出失败');
+        if (!res.ok || !data.items) {
+          throw new Error(data.error || '批量分割导出失败');
+        }
+        setBatchResults(data.items);
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : '批量分割导出失败');
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [probe, regions],
+  );
+
+  const handleAddExportSegment = useCallback(() => {
+    if (!probe) return;
+    setExportSegments((prev) =>
+      appendSplitSegment(prev, probe.duration, probe.fps, currentTime).map((item) =>
+        'id' in item ? item : { id: createId(), ...item },
+      ),
+    );
+  }, [currentTime, probe]);
+
+  const handleUpdateExportSegment = useCallback(
+    (id: string, patch: Partial<SplitSegmentInput>) => {
+      setExportSegments((prev) =>
+        prev.map((seg) => (seg.id === id ? { ...seg, ...patch } : seg)),
+      );
+    },
+    [],
+  );
+
+  const handleDeleteExportSegment = useCallback((id: string) => {
+    setExportSegments((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((seg) => seg.id !== id);
+    });
+  }, []);
+
+  const handleUploadSegmentCover = useCallback(async (segmentId: string, file: File) => {
+    setCoverBusyId(segmentId);
+    setCoverError(null);
+    try {
+      const payload = await encodeCoverImageToJson(file);
+      const res = await fetch('/api/media/upload-cover-json', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await parseJsonSafe<{
+        coverId?: string;
+        coverName?: string;
+        coverPreviewUrl?: string;
+        error?: string;
+      }>(res, '上传封面图失败');
+      if (!res.ok || !data.coverId || !data.coverPreviewUrl) {
+        throw new Error(data.error || '上传封面图失败');
+      }
+      setExportSegments((prev) =>
+        prev.map((s) =>
+          s.id === segmentId
+            ? {
+                ...s,
+                coverId: data.coverId,
+                coverPreviewUrl: data.coverPreviewUrl,
+                coverName: data.coverName || file.name,
+                coverDataUrl: payload.dataBase64,
+                coverMimeType: payload.mimeType,
+              }
+            : s,
+        ),
+      );
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : '上传封面失败');
+    } finally {
+      setCoverBusyId(null);
+    }
+  }, []);
+
+  const handleCaptureSegmentCover = useCallback(
+    async (segmentId: string, timestamp: number) => {
+      if (!probe) return;
+      setCoverBusyId(segmentId);
+      setCoverError(null);
+      try {
+        const res = await fetch('/api/media/capture-cover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileId: probe.fileId, timestamp }),
+        });
+        const data = await parseJsonSafe<{
+          coverId?: string;
+          coverName?: string;
+          coverPreviewUrl?: string;
+          error?: string;
+        }>(res, '截取封面帧失败');
+        if (!res.ok || !data.coverId || !data.coverPreviewUrl) {
+          throw new Error(data.error || '截取封面帧失败');
+        }
+        const captured = await fetchImageUrlAsDataUrl(data.coverPreviewUrl);
+        setExportSegments((prev) =>
+          prev.map((s) =>
+            s.id === segmentId
+              ? {
+                  ...s,
+                  coverId: data.coverId,
+                  coverPreviewUrl: data.coverPreviewUrl,
+                  coverName: data.coverName || '视频截帧',
+                  coverDataUrl: captured?.dataUrl,
+                  coverMimeType: captured?.mimeType || 'image/png',
+                }
+              : s,
+          ),
+        );
+      } catch (err) {
+        setCoverError(err instanceof Error ? err.message : '截取封面帧失败');
+      } finally {
+        setCoverBusyId(null);
+      }
+    },
+    [probe],
+  );
+
+  const buildSerializedProjectJson = useCallback(
+    async (overrideLocalPath?: string): Promise<string> => {
+      if (!probe) {
+        throw new Error('当前未加载视频，无法保存工程');
+      }
+      const enrichedSegments: SplitSegmentInput[] = await Promise.all(
+        exportSegments.map(async (seg) => {
+          if (seg.coverDataUrl || !seg.coverPreviewUrl) return seg;
+          const fetched = await fetchImageUrlAsDataUrl(seg.coverPreviewUrl);
+          if (!fetched) return seg;
+          return {
+            ...seg,
+            coverDataUrl: fetched.dataUrl,
+            coverMimeType: fetched.mimeType,
+          };
+        }),
+      );
+
+      const effectiveProbe: VideoProbeInfo =
+        overrideLocalPath && overrideLocalPath.trim()
+          ? { ...probe, localPath: overrideLocalPath.trim() }
+          : probe;
+
+      const project = serializeProjectFile({
+        probe: effectiveProbe,
+        regions,
+        transcript,
+        aspectRatio,
+        aspectFit,
+        exportSegments: enrichedSegments,
+      });
+      return encodeProjectFile(project);
+    },
+    [aspectFit, aspectRatio, exportSegments, probe, regions, transcript],
+  );
+
+  const handleProjectSaved = useCallback((result: SaveProjectResultInfo) => {
+    setProjectNotice({
+      kind: 'success',
+      text: `已保存工程文件「${result.fileName}」（下次可导入继续编辑）`,
+    });
+  }, []);
+
+  const handleSaveProjectDirectly = useCallback(async () => {
+    if (!probe) return;
+    const defaultFileName = buildProjectFileName(probe.fileName);
+
+    type SavePickerWindow = Window & {
+      showSaveFilePicker?: (options?: {
+        suggestedName?: string;
+        types?: Array<{
+          description?: string;
+          accept: Record<string, string[]>;
+        }>;
+      }) => Promise<{
+        name?: string;
+        createWritable: () => Promise<{
+          write: (data: Blob) => Promise<void>;
+          close: () => Promise<void>;
+        }>;
+      }>;
+    };
+
+    const fsWindow = window as SavePickerWindow;
+    if (typeof fsWindow.showSaveFilePicker === 'function') {
+      try {
+        // Call synchronously inside the click gesture so the native OS "Save As" dialog opens directly.
+        const fileHandle = await fsWindow.showSaveFilePicker({
+          suggestedName: defaultFileName,
+          types: [
+            {
+              description: `声影局部模糊工程文件 (${PROJECT_FILE_EXTENSION})`,
+              accept: { 'application/octet-stream': [PROJECT_FILE_EXTENSION] },
+            },
+          ],
+        });
+
+        setIsSavingProject(true);
+        const encodedContent = await buildSerializedProjectJson();
+        const writable = await fileHandle.createWritable();
+        await writable.write(new Blob([encodedContent], { type: 'application/octet-stream' }));
+        await writable.close();
+
+        setProjectNotice({
+          kind: 'success',
+          text: `已保存工程文件「${fileHandle.name || defaultFileName}」`,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        const inIframe = window.self !== window.top;
+        setSaveFallbackReason(
+          inIframe
+            ? '当前处于嵌入式预览框中，Chrome/Edge 浏览器安全策略会禁止跨源内嵌页面直接弹出系统「另存为」路径对话框。请点击下方「在独立标签页打开」即可像导入工程一样直接弹出系统保存路径窗口，或直接在此修改名称后下载保存。'
+            : '当前浏览器暂未允许直接弹出系统「另存为」路径对话框；您可以直接在此修改工程名称后下载保存（或在浏览器设置中开启「下载前询问每个文件的保存位置」）。',
+        );
+        setIsSaveProjectOpen(true);
+        return;
+      } finally {
+        setIsSavingProject(false);
+      }
+    }
+
+    setSaveFallbackReason(
+      '当前浏览器暂不支持直接唤起系统「另存为」对话框；您可以在此修改工程名称后下载保存（可在浏览器设置中开启「下载前询问每个文件的保存位置」以每次选择目录）。',
+    );
+    setIsSaveProjectOpen(true);
+  }, [buildSerializedProjectJson, probe]);
+
+  const handleRestoreVideoFromProject = useCallback(
+    async (project: VoiceBlurProjectFile) => {
+      if (project.sourceVideo.isDemo) {
+        await handleLoadDemo(project);
+        return;
+      }
+
+      const savedPath = formatProjectVideoPath(project.sourceVideo);
+      if (!project.sourceVideo.fileId && !project.sourceVideo.serverPath) {
+        setProbe(null);
+        setVideoUrl(null);
+        resetProjectState();
+        setPendingProject(project);
+        setPendingVideoLoadError(
+          '工程文件中未包含可自动读取的服务端缓存视频路径，请根据下方记录的详细路径手动拖入原视频。',
+        );
+        setMediaError(null);
+        setProjectNotice({
+          kind: 'error',
+          text: `自动读取原视频失败（${savedPath}），请按页面提示路径手动拖入视频`,
+        });
+        return;
+      }
+
+      setIsLoadingMedia(true);
+      setLoadingMessage(`正在尝试自动读取原视频「${project.sourceVideo.fileName}」…`);
+      setMediaError(null);
+
+      try {
+        const res = await fetch('/api/media/restore-source', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            fileId: project.sourceVideo.fileId,
+            serverPath: project.sourceVideo.serverPath,
+            fileName: project.sourceVideo.fileName,
+            isDemo: project.sourceVideo.isDemo,
+          }),
+        });
+
+        const data = await parseJsonSafe<{
+          probe?: VideoProbeInfo;
+          videoUrl?: string;
+          transcript?: TranscriptSegment[];
+          error?: string;
+        }>(res, '自动读取原视频失败');
+
+        if (!res.ok || !data.probe || !data.videoUrl) {
+          throw new Error(
+            data.error || '无法自动读取原视频文件，请根据下方提示路径手动拖入原视频。',
+          );
+        }
+
+        resetProjectState();
+        const wave = await extractWaveformFromUrl(data.videoUrl);
+        const restoredProbe: VideoProbeInfo = {
+          ...data.probe,
+          localPath: project.sourceVideo.filePath || data.probe.fileName,
+        };
+        setProbe(restoredProbe);
+        setVideoUrl(data.videoUrl);
+        setPeaks(wave.peaks);
+        setPendingProject(null);
+        setPendingVideoLoadError(null);
+        applyProjectToLoadedVideo(project, restoredProbe, data.transcript, true);
+      } catch (err) {
+        const reason =
+          err instanceof Error
+            ? err.message
+            : '无法自动读取原视频文件，请根据下方提示路径手动拖入原视频。';
+        setProbe(null);
+        setVideoUrl(null);
+        resetProjectState();
+        setPendingProject(project);
+        setPendingVideoLoadError(reason);
+        setMediaError(null);
+        setProjectNotice({
+          kind: 'error',
+          text: `自动读取原视频失败，请按提示路径手动拖入「${project.sourceVideo.fileName}」`,
+        });
+      } finally {
+        setIsLoadingMedia(false);
+      }
+    },
+    [applyProjectToLoadedVideo, handleLoadDemo, resetProjectState],
+  );
+
+  const handleImportProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        if (!isProjectFileName(file.name)) {
+          throw new Error(
+            `文件类型不匹配：仅支持导入本应用导出的 ${PROJECT_FILE_EXTENSION} 工程文件，无法导入普通 JSON 或其他文件`,
+          );
+        }
+        const raw = await file.text();
+        const project = decodeProjectFile(raw);
+
+        const matchesLoadedVideo =
+          probe &&
+          ((project.sourceVideo.fileId && probe.fileId === project.sourceVideo.fileId) ||
+            probe.fileName === project.sourceVideo.fileName);
+
+        if (probe && matchesLoadedVideo) {
+          const nextLocalPath =
+            project.sourceVideo.filePath && project.sourceVideo.filePath !== probe.localPath
+              ? project.sourceVideo.filePath
+              : probe.localPath;
+          const updatedProbe =
+            nextLocalPath !== probe.localPath ? { ...probe, localPath: nextLocalPath } : probe;
+          if (updatedProbe !== probe) {
+            setProbe(updatedProbe);
+          }
+          setPendingProject(null);
+          setPendingVideoLoadError(null);
+          applyProjectToLoadedVideo(project, updatedProbe);
+          return;
+        }
+
+        await handleRestoreVideoFromProject(project);
+      } catch (err) {
+        setProjectNotice({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '导入工程文件失败',
+        });
+      }
+    },
+    [applyProjectToLoadedVideo, handleRestoreVideoFromProject, probe],
+  );
+
+  const handleDirectExport = useCallback(() => {
+    if (!probe) return;
+    setExportError(null);
+    setExportResult(null);
+    setBatchResults(null);
+    setIsExportOpen(true);
+
+    const activeSegments =
+      exportSegments.length > 0
+        ? exportSegments
+        : [
+            {
+              id: createId(),
+              title: '视频0',
+              start: 0,
+              end: Math.max(0.1, roundTime(probe.duration)),
+            },
+          ];
+
+    const isSingleFullVideo =
+      activeSegments.length === 1 &&
+      activeSegments[0].start <= 0.02 &&
+      activeSegments[0].end >= probe.duration - 0.02;
+
+    if (isSingleFullVideo) {
+      void handleStartExport({
+        aspectRatio,
+        aspectFit,
+        coverId: activeSegments[0].coverId,
+      });
+    } else {
+      void handleStartBatchExport({
+        aspectRatio,
+        aspectFit,
+        segments: activeSegments,
+      });
+    }
+  }, [aspectFit, aspectRatio, exportSegments, handleStartBatchExport, handleStartExport, probe]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    if (!probe) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'KeyI') {
+        e.preventDefault();
+        handleSetInPoint();
+      } else if (e.code === 'KeyO') {
+        e.preventDefault();
+        handleSetOutPoint();
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        stepTime(-0.1);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        stepTime(0.1);
+      } else if ((e.code === 'Delete' || e.code === 'Backspace') && selectedRegionId) {
+        e.preventDefault();
+        handleDeleteRegion(selectedRegionId);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    handleDeleteRegion,
+    handleSetInPoint,
+    handleSetOutPoint,
+    probe,
+    selectedRegionId,
+    stepTime,
+    togglePlay,
+  ]);
+
+  return (
+    <div
+      data-state={probe ? 'ready' : 'empty'}
+      className="min-h-screen lg:h-screen flex flex-col bg-[#0F1115] text-[#E6E9EF] overflow-x-hidden lg:overflow-hidden"
+    >
+      <input
+        ref={replaceInputRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.mkv,.webm,.avi"
+        className="sr-only"
+        aria-label="更换本地视频文件"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleFileSelected(file);
+          e.target.value = '';
+        }}
+      />
+
+      <input
+        ref={projectInputRef}
+        type="file"
+        accept={PROJECT_FILE_EXTENSION}
+        className="sr-only"
+        aria-label="选择工程文件导入"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImportProjectFile(file);
+          e.target.value = '';
+        }}
+      />
+
+      <TopBar
+        probe={probe}
+        regionCount={regions.filter((r) => r.mode !== 'bypass').length}
+        exportCount={Math.max(1, exportSegments.length)}
+        isSavingProject={isSavingProject}
+        onReplaceVideo={() => replaceInputRef.current?.click()}
+        onImportProject={() => projectInputRef.current?.click()}
+        onExportProject={() => void handleSaveProjectDirectly()}
+        onOpenExport={handleDirectExport}
+        isExporting={isExporting}
+      />
+
+      {!probe || !videoUrl ? (
+        <DropzoneView
+          onFileSelected={(file) => void handleFileSelected(file)}
+          onImportProjectFile={(file) => void handleImportProjectFile(file)}
+          onTriggerImportProject={() => projectInputRef.current?.click()}
+          onLoadDemo={() => void handleLoadDemo()}
+          pendingProject={pendingProject}
+          pendingVideoLoadError={pendingVideoLoadError}
+          onCancelPendingProject={() => {
+            setPendingProject(null);
+            setPendingVideoLoadError(null);
+          }}
+          isLoading={isLoadingMedia}
+          loadingMessage={loadingMessage}
+          errorMessage={mediaError}
+        />
+      ) : (
+        <main className="flex-1 min-h-0 flex flex-col">
+          {/* Upper 3-column Studio Workspace */}
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+            <TranscriptPanel
+              transcript={transcript}
+              regions={regions}
+              selectedRegionId={selectedRegionId}
+              isTranscribing={isTranscribing}
+              transcribeError={transcribeError}
+              hasAudio={probe.hasAudio}
+              onRunTranscribe={() => void handleRunTranscribe()}
+              onSeekTo={seekTo}
+              onAddRegionFromSegment={handleAddRegionFromSegment}
+              onAddAllMatches={handleAddAllMatches}
+              onSelectRegion={handleSelectRegion}
+              onDeleteRegion={handleDeleteRegion}
+            />
+
+            <VideoMonitor
+              videoRef={videoRef}
+              videoUrl={videoUrl}
+              currentTime={currentTime}
+              duration={probe.duration}
+              fps={probe.fps}
+              isPlaying={isPlaying}
+              isRangePlaying={isRangePlaying}
+              previewProcessed={previewProcessed}
+              regions={regions}
+              inPoint={inPoint}
+              outPoint={outPoint}
+              draftRange={draftRange}
+              selectedRegion={selectedRegion}
+              onTogglePlay={togglePlay}
+              onSeekTo={seekTo}
+              onStepTime={stepTime}
+              onTogglePreviewMode={setPreviewProcessed}
+              onSetInPoint={handleSetInPoint}
+              onSetOutPoint={handleSetOutPoint}
+              onChangeInPoint={handleChangeInPoint}
+              onChangeOutPoint={handleChangeOutPoint}
+              onPlayInOutRange={handlePlayInOutRange}
+              onQuickMarkAtPlayhead={handleQuickMarkAtPlayhead}
+              onLoadedMetadata={() => {
+                if (videoRef.current && videoRef.current.duration > 0) {
+                  setProbe((prev) =>
+                    prev && !prev.duration
+                      ? { ...prev, duration: videoRef.current!.duration }
+                      : prev,
+                  );
+                }
+              }}
+              onTimeUpdate={() => {
+                if (videoRef.current) {
+                  setCurrentTime(videoRef.current.currentTime);
+                }
+              }}
+              onPlayStateChange={(playing) => {
+                setIsPlaying(playing);
+                if (!playing) {
+                  stopRangePlayback();
+                }
+              }}
+            />
+
+            <InspectorPanel
+              probe={probe}
+              regions={regions}
+              selectedRegion={selectedRegion}
+              exportSegmentsNode={
+                <ExportSegmentsPanel
+                  probe={probe}
+                  currentTime={currentTime}
+                  exportSegments={exportSegments}
+                  aspectRatio={aspectRatio}
+                  aspectFit={aspectFit}
+                  coverBusyId={coverBusyId}
+                  coverError={coverError}
+                  onChangeAspectRatio={setAspectRatio}
+                  onChangeAspectFit={setAspectFit}
+                  onAddSegment={handleAddExportSegment}
+                  onUpdateSegment={handleUpdateExportSegment}
+                  onDeleteSegment={handleDeleteExportSegment}
+                  onPlayRange={playRange}
+                  onUploadCoverFile={(segId, file) => void handleUploadSegmentCover(segId, file)}
+                  onCaptureCoverFrame={(segId, ts) => void handleCaptureSegmentCover(segId, ts)}
+                />
+              }
+              onUpdateRegion={handleUpdateRegion}
+              onDeleteRegion={handleDeleteRegion}
+              onPlayRange={playRange}
+              onChangeVideoPath={(nextPath) =>
+                setProbe((prev) => (prev ? { ...prev, localPath: nextPath } : prev))
+              }
+            />
+          </div>
+
+          {/* Bottom Full-Width Jianying-Style Timeline */}
+          <TimelinePanel
+            probe={probe}
+            peaks={peaks}
+            currentTime={currentTime}
+            regions={regions}
+            exportSegments={exportSegments}
+            selectedRegionId={selectedRegionId}
+            draftRange={draftRange}
+            canUndo={history.length > 0}
+            onSeekTo={seekTo}
+            onSelectRegion={handleSelectRegion}
+            onUpdateRegion={handleUpdateRegion}
+            onSetDraftRange={handleTimelineDraftRange}
+            onCommitRange={(start, end, mode, label) => addRegion(start, end, mode, label, 'manual')}
+            onUndo={handleUndo}
+          />
+        </main>
+      )}
+
+      {probe && (
+        <ExportModal
+          isOpen={isExportOpen}
+          exportSegments={exportSegments}
+          aspectRatio={aspectRatio}
+          aspectFit={aspectFit}
+          isExporting={isExporting}
+          exportError={exportError}
+          exportResult={exportResult}
+          batchResults={batchResults}
+          onClose={() => setIsExportOpen(false)}
+          onRetryExport={handleDirectExport}
+        />
+      )}
+
+      {probe && (
+        <SaveProjectModal
+          isOpen={isSaveProjectOpen}
+          probe={probe}
+          regionCount={regions.filter((r) => r.mode !== 'bypass').length}
+          exportSegments={exportSegments}
+          aspectRatio={aspectRatio}
+          fallbackReason={saveFallbackReason}
+          onBuildProjectJson={buildSerializedProjectJson}
+          onChangeVideoPath={(nextPath) =>
+            setProbe((prev) => (prev ? { ...prev, localPath: nextPath } : prev))
+          }
+          onClose={() => setIsSaveProjectOpen(false)}
+          onSaved={handleProjectSaved}
+        />
+      )}
+
+      {projectNotice && (
+        <div
+          role={projectNotice.kind === 'error' ? 'alert' : 'status'}
+          className={`fixed bottom-5 right-5 z-50 max-w-md rounded-lg border px-4 py-2.5 shadow-2xl flex items-center gap-2.5 text-xs ${
+            projectNotice.kind === 'error'
+              ? 'border-rose-500/45 bg-[#201419] text-rose-200'
+              : 'border-emerald-500/40 bg-[#121F1A] text-emerald-200'
+          }`}
+        >
+          {projectNotice.kind === 'error' ? (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+          )}
+          <span className="leading-snug">{projectNotice.text}</span>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setProjectNotice(null)}
+            className="p-0.5 rounded hover:bg-white/10 text-current/80 hover:text-white shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
