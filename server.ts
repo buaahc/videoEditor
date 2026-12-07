@@ -6,8 +6,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { buildFfmpegArgs } from './src/lib/ffmpegBuilder.ts';
+import {
+  mergeTranscriptSegments,
+  parseTranscriptJsonResponse,
+  TRANSCRIBE_CHUNK_SECONDS,
+} from './src/lib/transcriptParser.ts';
 import type {
   AspectFitMode,
   AudioRegion,
@@ -64,9 +69,235 @@ interface RegisteredCover {
   originalName: string;
 }
 
+interface TranscribeChunkItem {
+  index: number;
+  filePath: string;
+  start: number;
+  end: number;
+}
+
+interface TranscribeChunkSet {
+  chunkSetId: string;
+  fileId: string;
+  dirPath: string;
+  chunks: TranscribeChunkItem[];
+  createdAt: number;
+}
+
 const mediaRegistry = new Map<string, RegisteredMedia>();
 const exportRegistry = new Map<string, ExportedMedia>();
 const coverRegistry = new Map<string, RegisteredCover>();
+const transcribeChunkRegistry = new Map<string, TranscribeChunkSet>();
+
+function cleanupTranscribeChunkSet(chunkSetId: string): void {
+  const existing = transcribeChunkRegistry.get(chunkSetId);
+  if (!existing) return;
+  transcribeChunkRegistry.delete(chunkSetId);
+  fs.rmSync(existing.dirPath, { recursive: true, force: true });
+}
+
+function cleanupStaleTranscribeChunkSets(): void {
+  const now = Date.now();
+  for (const [id, item] of transcribeChunkRegistry.entries()) {
+    if (now - item.createdAt > 30 * 60 * 1000) {
+      cleanupTranscribeChunkSet(id);
+    }
+  }
+}
+
+async function probeAudioDuration(filePath: string): Promise<number> {
+  const { stdout } = await execFileAsync('ffprobe', [
+    '-v',
+    'quiet',
+    '-print_format',
+    'json',
+    '-show_format',
+    filePath,
+  ]);
+  const parsed = JSON.parse(stdout) as { format?: { duration?: string } };
+  const dur = Number(parsed.format?.duration || 0);
+  return Number.isFinite(dur) && dur > 0 ? dur : 0;
+}
+
+async function createTranscribeChunkSet(media: RegisteredMedia): Promise<TranscribeChunkSet> {
+  cleanupStaleTranscribeChunkSets();
+  const chunkSetId = crypto.randomUUID();
+  const dirPath = path.join(UPLOAD_DIR, `${media.probe.fileId}_asr_${chunkSetId}`);
+  fs.mkdirSync(dirPath, { recursive: true });
+
+  const pattern = path.join(dirPath, 'chunk_%04d.mp3');
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        media.path,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        '-f',
+        'segment',
+        '-segment_time',
+        String(TRANSCRIBE_CHUNK_SECONDS),
+        '-reset_timestamps',
+        '1',
+        pattern,
+      ],
+      { maxBuffer: 10 * 1024 * 1024 },
+    );
+
+    const files = fs
+      .readdirSync(dirPath)
+      .filter((name) => name.endsWith('.mp3'))
+      .sort();
+
+    if (files.length === 0) {
+      throw new Error('音频分片提取失败，未生成有效的音频切片');
+    }
+
+    const chunks: TranscribeChunkItem[] = [];
+    let offset = 0;
+    for (let i = 0; i < files.length; i += 1) {
+      const filePath = path.join(dirPath, files[i]);
+      const dur = await probeAudioDuration(filePath);
+      const effectiveDur = dur > 0 ? dur : Math.max(0, media.probe.duration - offset);
+      const start = Math.round(offset * 1000) / 1000;
+      const end = Math.min(
+        media.probe.duration > 0 ? media.probe.duration : offset + effectiveDur,
+        Math.round((offset + effectiveDur) * 1000) / 1000,
+      );
+      chunks.push({ index: i, filePath, start, end });
+      offset += effectiveDur;
+    }
+
+    const chunkSet: TranscribeChunkSet = {
+      chunkSetId,
+      fileId: media.probe.fileId,
+      dirPath,
+      chunks,
+      createdAt: Date.now(),
+    };
+    transcribeChunkRegistry.set(chunkSetId, chunkSet);
+    return chunkSet;
+  } catch (err) {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function getApiErrorStatus(err: unknown): number {
+  if (err && typeof err === 'object' && 'status' in err) {
+    const status = Number((err as { status?: unknown }).status);
+    if (Number.isFinite(status) && status >= 400 && status < 600) {
+      return status;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/API_KEY_INVALID|INVALID_ARGUMENT/i.test(msg)) return 400;
+  if (/PERMISSION_DENIED/i.test(msg)) return 403;
+  if (/NOT_FOUND/i.test(msg)) return 404;
+  if (/RESOURCE_EXHAUSTED|429/i.test(msg)) return 429;
+  return 500;
+}
+
+function isRetryableTranscribeError(err: unknown): boolean {
+  const status = getApiErrorStatus(err);
+  if (status === 400 || status === 401 || status === 403 || status === 404) {
+    return false;
+  }
+  if (status === 429 || status >= 500) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /timeout|timed out|ECONNRESET|EAI_AGAIN|fetch|network|JSON/i.test(msg);
+}
+
+async function transcribeChunkAudio(
+  ai: GoogleGenAI,
+  chunk: TranscribeChunkItem,
+  totalDuration: number,
+  keywordHint?: string,
+): Promise<TranscriptSegment[]> {
+  const audioBytes = fs.readFileSync(chunk.filePath);
+  if (audioBytes.length === 0) {
+    return [];
+  }
+  const base64Audio = audioBytes.toString('base64');
+  const cleanHint = typeof keywordHint === 'string' ? keywordHint.trim().slice(0, 80) : '';
+  const promptText = [
+    '请仔细听这段音频，按完整自然短句（每段约 5～20 秒）分段转录语音内容，保留专有名词、人名、历史词汇等原文，给出每段相对于本段音频开头的开始秒数(start)与结束秒数(end)。要求时间精准贴合说话起止点；若段内无清晰人声则返回空数组。',
+    cleanHint ? `特别注意准确拼写与识别以下关键词：${cleanHint}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  let lastError: unknown;
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'audio/mp3',
+                data: base64Audio,
+              },
+            },
+            {
+              text: promptText,
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              segments: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    start: { type: Type.NUMBER, description: 'Segment start time in seconds' },
+                    end: { type: Type.NUMBER, description: 'Segment end time in seconds' },
+                    text: { type: Type.STRING, description: 'Spoken text in this segment' },
+                  },
+                  required: ['start', 'end', 'text'],
+                },
+              },
+            },
+            required: ['segments'],
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '{"segments":[]}').trim();
+      const maxEnd = totalDuration > 0 ? totalDuration : chunk.end;
+      const parsed = parseTranscriptJsonResponse(
+        rawJson,
+        chunk.start,
+        maxEnd,
+        `asr-c${chunk.index}`,
+      );
+      return parsed.segments;
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableTranscribeError(err) || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+    }
+  }
+  throw lastError;
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -490,8 +721,122 @@ async function startServer() {
     res.sendFile(path.resolve(media.path));
   });
 
+  app.post('/api/media/transcribe/prepare', async (req, res) => {
+    const { fileId } = (req.body || {}) as { fileId?: string };
+    if (!fileId) {
+      res.status(400).json({ error: '缺少 fileId 参数' });
+      return;
+    }
+    if (fileId === DEMO_FILE_ID) {
+      res.json({
+        chunkSetId: DEMO_FILE_ID,
+        totalChunks: 1,
+        chunks: [{ index: 0, start: 0, end: 12 }],
+        immediateSegments: DEMO_TRANSCRIPT,
+      });
+      return;
+    }
+
+    const media = mediaRegistry.get(fileId);
+    if (!media || !fs.existsSync(media.path)) {
+      res.status(404).json({ error: '视频会话已过期，请重新拖入音视频文件' });
+      return;
+    }
+    if (!media.probe.hasAudio) {
+      res.status(400).json({ error: '该文件不包含音轨，无法进行语音识别' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(400).json({
+        error:
+          '未检测到 GEMINI_API_KEY。请检查环境变量配置，或直接点击波形时间轴手动拖选模糊区间。',
+      });
+      return;
+    }
+
+    try {
+      const chunkSet = await createTranscribeChunkSet(media);
+      res.json({
+        chunkSetId: chunkSet.chunkSetId,
+        totalChunks: chunkSet.chunks.length,
+        chunks: chunkSet.chunks.map((c) => ({
+          index: c.index,
+          start: c.start,
+          end: c.end,
+        })),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '准备语音识别分段失败';
+      res.status(500).json({ error: `语音识别失败：${message}` });
+    }
+  });
+
+  app.post('/api/media/transcribe/chunk', async (req, res) => {
+    const { fileId, chunkSetId, chunkIndex, keywordHint } = (req.body || {}) as {
+      fileId?: string;
+      chunkSetId?: string;
+      chunkIndex?: number;
+      keywordHint?: string;
+    };
+    if (!fileId || !chunkSetId || typeof chunkIndex !== 'number') {
+      res.status(400).json({ error: '缺少必要分片参数' });
+      return;
+    }
+
+    const media = mediaRegistry.get(fileId);
+    const chunkSet = transcribeChunkRegistry.get(chunkSetId);
+    if (!media || !chunkSet || chunkSet.fileId !== fileId) {
+      res.status(404).json({ error: '语音识别分片会话已过期，请重新发起识别' });
+      return;
+    }
+
+    const chunk = chunkSet.chunks[chunkIndex];
+    if (!chunk || !fs.existsSync(chunk.filePath)) {
+      res.status(404).json({ error: `找不到第 ${chunkIndex + 1} 段音频切片` });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(400).json({
+        error:
+          '未检测到 GEMINI_API_KEY。请检查环境变量配置，或直接点击波形时间轴手动拖选模糊区间。',
+      });
+      return;
+    }
+
+    try {
+      const segments = await transcribeChunkAudio(
+        ai,
+        chunk,
+        media.probe.duration,
+        keywordHint,
+      );
+      res.json({ segments });
+    } catch (err) {
+      const status = getApiErrorStatus(err);
+      const message = err instanceof Error ? err.message : '语音识别失败';
+      res.status(status >= 400 && status < 500 ? status : 500).json({
+        error: `语音识别失败：${message}`,
+      });
+    }
+  });
+
+  app.post('/api/media/transcribe/cleanup', (req, res) => {
+    const { chunkSetId } = (req.body || {}) as { chunkSetId?: string };
+    if (chunkSetId && chunkSetId !== DEMO_FILE_ID) {
+      cleanupTranscribeChunkSet(chunkSetId);
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/media/transcribe', async (req, res) => {
-    const { fileId } = req.body as { fileId?: string };
+    const { fileId, keywordHint } = (req.body || {}) as {
+      fileId?: string;
+      keywordHint?: string;
+    };
     if (!fileId) {
       res.status(400).json({ error: '缺少 fileId 参数' });
       return;
@@ -515,87 +860,43 @@ async function startServer() {
     if (!ai) {
       res.status(400).json({
         error:
-          '未检测到 GEMINI_API_KEY。您可以在右上角设置面板配置密钥以启用智能识别，或直接点击波形时间轴手动拖选模糊区间。',
+          '未检测到 GEMINI_API_KEY。请检查环境变量配置，或直接点击波形时间轴手动拖选模糊区间。',
       });
       return;
     }
 
-    const tempAudioPath = path.join(UPLOAD_DIR, `${fileId}_asr.mp3`);
+    let chunkSet: TranscribeChunkSet | null = null;
     try {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-i',
-        media.path,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-b:a',
-        '48k',
-        tempAudioPath,
-      ]);
-      const audioBytes = fs.readFileSync(tempAudioPath);
-      const base64Audio = audioBytes.toString('base64');
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'audio/mp3',
-                data: base64Audio,
-              },
-            },
-            {
-              text:
-                '请仔细听这段音频，按短句或词组切分并逐段转录语音内容（保留专有名词、人名等原文），给出每段准确的开始秒数(start)与结束秒数(end)。要求时间精准贴合说话起止点。',
-            },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              segments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start: { type: Type.NUMBER, description: 'Segment start time in seconds' },
-                    end: { type: Type.NUMBER, description: 'Segment end time in seconds' },
-                    text: { type: Type.STRING, description: 'Spoken text in this segment' },
-                  },
-                  required: ['start', 'end', 'text'],
-                },
-              },
-            },
-            required: ['segments'],
-          },
-        },
-      });
-
-      const rawJson = (response.text ?? '{"segments":[]}').trim();
-      const parsed = JSON.parse(rawJson) as {
-        segments?: Array<{ start: number; end: number; text: string }>;
+      chunkSet = await createTranscribeChunkSet(media);
+      let merged: TranscriptSegment[] = [];
+      let nextIdx = 0;
+      const concurrency = Math.min(3, chunkSet.chunks.length);
+      const runWorker = async () => {
+        while (nextIdx < chunkSet!.chunks.length) {
+          const idx = nextIdx;
+          nextIdx += 1;
+          const chunk = chunkSet!.chunks[idx];
+          const chunkSegments = await transcribeChunkAudio(
+            ai,
+            chunk,
+            media.probe.duration,
+            keywordHint,
+          );
+          merged = mergeTranscriptSegments(merged, chunkSegments);
+        }
       };
-      const segments: TranscriptSegment[] = (parsed.segments || [])
-        .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
-        .map((s, idx) => ({
-          id: `asr-${idx}-${Date.now()}`,
-          start: Math.max(0, Math.round(s.start * 100) / 100),
-          end: Math.min(media.probe.duration, Math.round(s.end * 100) / 100),
-          text: String(s.text || '').trim(),
-        }));
-
-      res.json({ segments });
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      res.json({ segments: merged });
     } catch (err) {
+      const status = getApiErrorStatus(err);
       const message = err instanceof Error ? err.message : '语音识别失败';
-      res.status(500).json({ error: `语音识别失败：${message}` });
+      res.status(status >= 400 && status < 500 ? status : 500).json({
+        error: `语音识别失败：${message}`,
+      });
     } finally {
-      fs.rmSync(tempAudioPath, { force: true });
+      if (chunkSet) {
+        cleanupTranscribeChunkSet(chunkSet.chunkSetId);
+      }
     }
   });
 

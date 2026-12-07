@@ -44,6 +44,7 @@ import {
   clampRegion,
   roundTime,
 } from './lib/timelineMath.ts';
+import { mergeTranscriptSegments } from './lib/transcriptParser.ts';
 import type {
   AspectFitMode,
   AudioRegion,
@@ -198,7 +199,12 @@ export default function App() {
   const [mediaError, setMediaError] = useState<string | null>(null);
 
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribeProgress, setTranscribeProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
 
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -285,8 +291,14 @@ export default function App() {
     setActiveExportSlotId(freshExportSlots[0].id);
     setProcessSlots(freshProcessSlots);
     setActiveProcessSlotId(freshProcessSlots[0].id);
+    if (transcribeAbortRef.current) {
+      transcribeAbortRef.current.abort();
+      transcribeAbortRef.current = null;
+    }
     setCurrentTime(0);
     setIsPlaying(false);
+    setIsTranscribing(false);
+    setTranscribeProgress(null);
     setTranscribeError(null);
     setExportError(null);
     setExportResult(null);
@@ -930,17 +942,8 @@ export default function App() {
   const handleTimelineDraftRange = useCallback(
     (range: { start: number; end: number } | null) => {
       setDraftRange(range);
-      if (!activeSlot || activeSlot.locked) return;
-      const targetId = activeSlot.id;
-      updateCurrentTabSlots((prev) =>
-        updateEditableSlotById(
-          prev,
-          targetId,
-          range ? { start: range.start, end: range.end } : { start: null, end: null },
-        ),
-      );
     },
-    [activeSlot, updateCurrentTabSlots],
+    [],
   );
 
   const handlePlaySlotRange = useCallback(
@@ -1069,30 +1072,161 @@ export default function App() {
     [addRegion, commitRegions, currentTime, probe, processSlots, regions],
   );
 
-  const handleRunTranscribe = useCallback(async () => {
-    if (!probe) return;
-    setIsTranscribing(true);
-    setTranscribeError(null);
-    try {
-      const res = await fetch('/api/media/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fileId: probe.fileId }),
-      });
-      const data = await parseJsonSafe<{
-        segments?: TranscriptSegment[];
-        error?: string;
-      }>(res, '语音识别失败');
-      if (!res.ok) {
-        throw new Error(data.error || '语音识别失败');
+  const handleRunTranscribe = useCallback(
+    async (keywordHint?: string) => {
+      if (!probe) return;
+      if (transcribeAbortRef.current) {
+        transcribeAbortRef.current.abort();
       }
-      setTranscript(data.segments || []);
-    } catch (err) {
-      setTranscribeError(err instanceof Error ? err.message : '语音识别失败');
-    } finally {
-      setIsTranscribing(false);
-    }
-  }, [probe]);
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
+
+      setIsTranscribing(true);
+      setTranscribeError(null);
+      setTranscribeProgress(null);
+      setTranscript([]);
+
+      let chunkSetId: string | null = null;
+      try {
+        const prepRes = await fetch('/api/media/transcribe/prepare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileId: probe.fileId }),
+          signal: controller.signal,
+        });
+        const prep = await parseJsonSafe<{
+          chunkSetId?: string;
+          totalChunks?: number;
+          chunks?: Array<{ index: number; start: number; end: number }>;
+          immediateSegments?: TranscriptSegment[];
+          error?: string;
+        }>(prepRes, '准备语音识别分段失败');
+
+        if (!prepRes.ok) {
+          throw new Error(prep.error || '语音识别失败');
+        }
+
+        if (Array.isArray(prep.immediateSegments)) {
+          if (!controller.signal.aborted) {
+            setTranscript(prep.immediateSegments);
+          }
+          return;
+        }
+
+        chunkSetId = prep.chunkSetId || null;
+        const chunks = Array.isArray(prep.chunks) ? prep.chunks : [];
+        if (!chunkSetId || chunks.length === 0) {
+          return;
+        }
+
+        setTranscribeProgress({ completed: 0, total: chunks.length });
+
+        let nextIdx = 0;
+        let completed = 0;
+        let succeeded = 0;
+        let failedCount = 0;
+        let fatalError: Error | null = null;
+        let firstChunkError: Error | null = null;
+
+        const runWorker = async () => {
+          while (!controller.signal.aborted && !fatalError) {
+            const i = nextIdx;
+            nextIdx += 1;
+            if (i >= chunks.length) break;
+
+            const chunk = chunks[i];
+            try {
+              const chunkRes = await fetch('/api/media/transcribe/chunk', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  fileId: probe.fileId,
+                  chunkSetId,
+                  chunkIndex: chunk.index,
+                  keywordHint,
+                }),
+                signal: controller.signal,
+              });
+              const chunkData = await parseJsonSafe<{
+                segments?: TranscriptSegment[];
+                error?: string;
+              }>(chunkRes, '语音识别失败');
+
+              if (!chunkRes.ok) {
+                const err = new Error(chunkData.error || '语音识别失败');
+                if (
+                  chunkRes.status === 400 ||
+                  chunkRes.status === 401 ||
+                  chunkRes.status === 403 ||
+                  chunkRes.status === 404
+                ) {
+                  fatalError = err;
+                  controller.abort();
+                  break;
+                }
+                failedCount += 1;
+                if (!firstChunkError) firstChunkError = err;
+              } else {
+                succeeded += 1;
+                const incoming = chunkData.segments || [];
+                if (!controller.signal.aborted && incoming.length > 0) {
+                  setTranscript((prev) => mergeTranscriptSegments(prev, incoming));
+                }
+              }
+            } catch (err) {
+              if (controller.signal.aborted) break;
+              failedCount += 1;
+              if (!firstChunkError) {
+                firstChunkError = err instanceof Error ? err : new Error('语音识别失败');
+              }
+            } finally {
+              completed += 1;
+              if (!controller.signal.aborted) {
+                setTranscribeProgress({ completed, total: chunks.length });
+              }
+            }
+          }
+        };
+
+        const workerCount = Math.min(3, chunks.length);
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+        if (fatalError) {
+          throw fatalError;
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (succeeded === 0 && failedCount > 0 && firstChunkError) {
+          throw firstChunkError;
+        }
+        if (failedCount > 0) {
+          setTranscribeError(
+            `部分时段（${failedCount} 段）识别超时或失败，其余段落已保留并可正常搜索。`,
+          );
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setTranscribeError(err instanceof Error ? err.message : '语音识别失败');
+        }
+      } finally {
+        if (chunkSetId) {
+          fetch('/api/media/transcribe/cleanup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chunkSetId }),
+            keepalive: true,
+          }).catch(() => {});
+        }
+        if (transcribeAbortRef.current === controller) {
+          transcribeAbortRef.current = null;
+          setIsTranscribing(false);
+          setTranscribeProgress(null);
+        }
+      }
+    },
+    [probe],
+  );
 
   const handleAddRegionFromSegment = useCallback(
     (seg: TranscriptSegment, mode: EditMode) => {
@@ -1752,9 +1886,10 @@ export default function App() {
               regions={regions}
               selectedRegionId={selectedRegionId}
               isTranscribing={isTranscribing}
+              transcribeProgress={transcribeProgress}
               transcribeError={transcribeError}
               hasAudio={probe.hasAudio}
-              onRunTranscribe={() => void handleRunTranscribe()}
+              onRunTranscribe={(hint) => void handleRunTranscribe(hint)}
               onSeekTo={seekTo}
               onAddRegionFromSegment={handleAddRegionFromSegment}
               onAddAllMatches={handleAddAllMatches}

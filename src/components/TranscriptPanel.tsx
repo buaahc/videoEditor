@@ -8,9 +8,10 @@ interface TranscriptPanelProps {
   regions: AudioRegion[];
   selectedRegionId: string | null;
   isTranscribing: boolean;
+  transcribeProgress?: { completed: number; total: number } | null;
   transcribeError: string | null;
   hasAudio: boolean;
-  onRunTranscribe: () => void;
+  onRunTranscribe: (keywordHint?: string) => void;
   onSeekTo: (time: number) => void;
   onAddRegionFromSegment: (seg: TranscriptSegment, mode: EditMode) => void;
   onAddAllMatches: (matches: TranscriptSegment[], mode: EditMode, label: string) => void;
@@ -31,6 +32,7 @@ export function TranscriptPanel({
   regions,
   selectedRegionId,
   isTranscribing,
+  transcribeProgress = null,
   transcribeError,
   hasAudio,
   onRunTranscribe,
@@ -61,7 +63,7 @@ export function TranscriptPanel({
           <button
             type="button"
             disabled={!hasAudio || isTranscribing}
-            onClick={onRunTranscribe}
+            onClick={() => onRunTranscribe(query)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#1E232E] border border-[#2F3646] text-xs font-medium text-sky-300 hover:bg-[#252C3A] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isTranscribing ? (
@@ -69,7 +71,11 @@ export function TranscriptPanel({
             ) : (
               <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-            {isTranscribing ? '识别中…' : 'AI 语音识别'}
+            {isTranscribing
+              ? transcribeProgress && transcribeProgress.total > 1
+                ? `识别中 ${transcribeProgress.completed}/${transcribeProgress.total}`
+                : '识别中…'
+              : 'AI 语音识别'}
           </button>
         </div>
 
