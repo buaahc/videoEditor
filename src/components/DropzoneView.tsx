@@ -68,18 +68,18 @@ export function DropzoneView({
             className="font-display text-2xl sm:text-4xl font-semibold tracking-tight text-[#F8FAFC] mb-2.5"
             style={{ textWrap: 'balance' }}
           >
-            拖入视频，精准模糊或剪除敏感语音片段
+            拖入视频或音频，精准模糊或剪除敏感语音片段
           </h1>
           <p
             className="text-sm sm:text-base text-[#94A3B8] max-w-xl mx-auto leading-relaxed"
             style={{ textWrap: 'balance' }}
           >
-            类似剪映的时间轴波形操作体验。在语音波形上选中特定词句进行低通模糊、哔声消音或裁剪删除，其余画面与原音轨完整保留并导出。
+            类似剪映的时间轴波形操作体验。支持视频与 MP3 等音频文件，在语音波形上选中特定词句进行低通模糊、哔声消音或裁剪删除，其余内容完整保留并导出。
           </p>
         </div>
 
         <section
-          aria-label="视频上传区域"
+          aria-label="音视频上传区域"
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragging(true);
@@ -99,9 +99,9 @@ export function DropzoneView({
           <input
             ref={inputRef}
             type="file"
-            accept="video/*,.mp4,.mov,.mkv,.webm,.avi"
+            accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.avi,.mp3,.wav,.m4a,.aac,.ogg,.flac"
             className="sr-only"
-            aria-label="选择本地视频文件"
+            aria-label="选择本地音视频文件"
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) onFileSelected(file);
@@ -147,10 +147,12 @@ export function DropzoneView({
                       )}
                       <p className="text-[11px] text-[#94A3B8] pt-0.5">
                         文件名：{pendingProject.sourceVideo.fileName}
-                        {pendingProject.sourceVideo.width > 0 &&
-                        pendingProject.sourceVideo.height > 0
-                          ? ` · ${pendingProject.sourceVideo.width}×${pendingProject.sourceVideo.height}`
-                          : ''}
+                        {pendingProject.sourceVideo.hasVideo === false
+                          ? ' · 纯音频'
+                          : pendingProject.sourceVideo.width > 0 &&
+                              pendingProject.sourceVideo.height > 0
+                            ? ` · ${pendingProject.sourceVideo.width}×${pendingProject.sourceVideo.height}`
+                            : ''}
                         {pendingProject.sourceVideo.duration > 0
                           ? ` · ${formatTimecode(pendingProject.sourceVideo.duration)}`
                           : ''}
@@ -216,11 +218,11 @@ export function DropzoneView({
             {isLoading
               ? loadingMessage
               : pendingProject
-                ? `请拖入原视频「${pendingProject.sourceVideo.fileName}」或点击下方按钮选择`
-                : '将视频文件或工程文件拖拽到此处，或点击下方按钮导入'}
+                ? `请拖入原文件「${pendingProject.sourceVideo.fileName}」或点击下方按钮选择`
+                : '将视频 / 音频文件或工程文件拖拽到此处，或点击下方按钮导入'}
           </p>
           <p className="text-xs text-[#8894A8] mb-7">
-            支持 MP4 · MOV · MKV · WebM 视频及 {PROJECT_FILE_EXTENSION} 加密校验工程文件 · 仅语音模糊时视频流采用无损直出（-c:v copy）
+            支持 MP4 · MOV · MKV · WebM 视频、MP3 · WAV · M4A 音频及 {PROJECT_FILE_EXTENSION} 加密校验工程文件
           </p>
 
           {errorMessage && (
@@ -240,7 +242,7 @@ export function DropzoneView({
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sky-500 text-slate-950 text-sm font-semibold hover:bg-sky-400 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Upload className="w-4 h-4" aria-hidden="true" />
-              {pendingProject ? '选择原视频继续编辑' : '选择本地视频'}
+              {pendingProject ? '选择原文件继续编辑' : '选择本地音视频'}
             </button>
 
             <button

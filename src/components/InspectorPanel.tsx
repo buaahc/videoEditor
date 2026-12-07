@@ -47,11 +47,12 @@ export function InspectorPanel({
   const bypassCount = regions.filter((r) => r.mode === 'bypass').length;
   const outputDuration = computeOutputDuration(probe.duration, regions);
   const isLosslessCopy = cutCount === 0;
+  const isAudioOnly = probe.hasVideo === false;
 
   return (
     <aside
       aria-label="局部处理属性与导出分段面板"
-      className="w-full lg:w-[320px] xl:w-[350px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#242934] bg-[#14171E] flex flex-col min-h-0 overflow-y-auto"
+      className="w-full lg:w-[320px] xl:w-[350px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#242934] bg-[#14171E] flex flex-col min-h-0 lg:h-full overflow-y-auto pb-4"
     >
       {exportSegmentsNode}
 
@@ -275,13 +276,19 @@ export function InspectorPanel({
           <div className="flex items-center justify-between gap-2">
             <dt className="text-[#8894A8]">视频流策略</dt>
             <dd className="font-medium text-emerald-300 text-right">
-              {isLosslessCopy ? '原画无损直出 (-c:v copy)' : '裁剪无缝拼接'}
+              {isAudioOnly
+                ? '音频合成 MP4 视频 (H.264)'
+                : isLosslessCopy
+                  ? '原画无损直出 (-c:v copy)'
+                  : '裁剪无缝拼接'}
             </dd>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <dt className="text-[#8894A8]">原始画质 / 时长</dt>
+            <dt className="text-[#8894A8]">{isAudioOnly ? '源音频 / 时长' : '原始画质 / 时长'}</dt>
             <dd className="font-mono tabular-nums text-[#CBD5E1]">
-              {probe.width}×{probe.height} · {formatTimecode(outputDuration)}
+              {isAudioOnly
+                ? `${(probe.audioCodec || 'MP3').toUpperCase()} · ${formatTimecode(outputDuration)}`
+                : `${probe.width}×${probe.height} · ${formatTimecode(outputDuration)}`}
             </dd>
           </div>
           <div className="flex items-center justify-between gap-2">
@@ -299,18 +306,18 @@ export function InspectorPanel({
               htmlFor="source-video-path-input"
               className="block text-[11px] font-medium text-[#94A3B8]"
             >
-              源视频路径（保存工程时记录）
+              {isAudioOnly ? '源音频路径（保存工程时记录）' : '源视频路径（保存工程时记录）'}
             </label>
             <input
               id="source-video-path-input"
               type="text"
               value={probe.localPath ?? probe.fileName}
               onChange={(e) => onChangeVideoPath(e.target.value)}
-              placeholder="如 D:\素材\视频.mp4"
+              placeholder={isAudioOnly ? '如 D:\\素材\\录音.mp3' : '如 D:\\素材\\视频.mp4'}
               className="w-full px-2.5 py-1.5 rounded-lg bg-[#0F1115] border border-[#272D39] font-mono text-[11px] text-[#E2E8F0] focus:outline-none focus:border-sky-500"
             />
             <p className="text-[10px] text-[#6E7A8F] leading-snug">
-              导入工程时将自动读取原视频；若读取失败，会醒目提示此路径方便重新拖入。
+              导入工程时将自动读取原文件；若读取失败，会醒目提示此路径方便重新拖入。
             </p>
           </div>
         )}

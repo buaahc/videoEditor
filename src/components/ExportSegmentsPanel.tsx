@@ -1,13 +1,12 @@
 import { useRef } from 'react';
 import { Film, ImagePlus, Play, Plus, Trash2, X } from 'lucide-react';
-import { formatTimecode, frameToTime, timeToFrame } from '../lib/timelineMath.ts';
+import { formatTimecode, timeToFrame } from '../lib/timelineMath.ts';
 import type {
   AspectFitMode,
   ExportAspectRatio,
   SplitSegmentInput,
   VideoProbeInfo,
 } from '../lib/types.ts';
-import { FrameInput } from './FrameInput.tsx';
 
 export const ASPECT_RATIO_OPTIONS: Array<{
   value: ExportAspectRatio;
@@ -27,6 +26,8 @@ interface ExportSegmentsPanelProps {
   probe: VideoProbeInfo;
   currentTime: number;
   exportSegments: SplitSegmentInput[];
+  selectedSegmentId?: string | null;
+  hasSelectionRange?: boolean;
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
   coverBusyId: string | null;
@@ -34,6 +35,8 @@ interface ExportSegmentsPanelProps {
   onChangeAspectRatio: (ratio: ExportAspectRatio) => void;
   onChangeAspectFit: (fit: AspectFitMode) => void;
   onAddSegment: () => void;
+  onSelectSegment?: (id: string) => void;
+  onApplySelectionToSegment?: (id: string) => void;
   onUpdateSegment: (id: string, patch: Partial<SplitSegmentInput>) => void;
   onDeleteSegment: (id: string) => void;
   onPlayRange: (start: number, end: number) => void;
@@ -45,6 +48,8 @@ export function ExportSegmentsPanel({
   probe,
   currentTime,
   exportSegments,
+  selectedSegmentId = null,
+  hasSelectionRange = false,
   aspectRatio,
   aspectFit,
   coverBusyId,
@@ -52,6 +57,8 @@ export function ExportSegmentsPanel({
   onChangeAspectRatio,
   onChangeAspectFit,
   onAddSegment,
+  onSelectSegment,
+  onApplySelectionToSegment,
   onUpdateSegment,
   onDeleteSegment,
   onPlayRange,
@@ -63,6 +70,7 @@ export function ExportSegmentsPanel({
 
   const safeFps = probe.fps > 0 ? probe.fps : 30;
   const minGap = Math.max(0.05, 1 / safeFps);
+  const isAudioOnly = probe.hasVideo === false;
 
   return (
     <section
@@ -107,7 +115,7 @@ export function ExportSegmentsPanel({
       </div>
 
       <div className="p-3 space-y-2.5">
-        {/* Global Unified Export Aspect Ratio */}
+        {/* Global Unified Export Aspect Ratio (always available for both video & audio inputs) */}
         <div className="rounded-lg border border-[#242936] bg-[#0F1115] p-2.5 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[#94A3B8]">统一导出比例</span>
@@ -163,24 +171,27 @@ export function ExportSegmentsPanel({
         </div>
 
         {/* Segment Cards: 视频0, 视频1, ... */}
-        <div className="space-y-2 max-h-[280px] overflow-y-auto pr-0.5">
+        <div className="space-y-2 max-h-[280px] overflow-y-auto pr-0.5 pb-2">
           {exportSegments.map((seg, idx) => {
             const segDuration = Math.max(0, seg.end - seg.start);
             const isBusy = coverBusyId === seg.id;
-            const currentSnapped = frameToTime(
-              timeToFrame(currentTime, safeFps),
-              safeFps,
-              0,
-              probe.duration,
-            );
+            const startFrame = timeToFrame(seg.start, safeFps);
+            const endFrame = timeToFrame(seg.end, safeFps);
+
+            const isSelected = selectedSegmentId === seg.id;
 
             return (
               <div
                 key={seg.id}
                 data-testid={`export-segment-card-${idx}`}
-                className="rounded-lg border border-[#262C38] bg-[#0F1115] p-2.5 space-y-2"
+                onClick={() => onSelectSegment?.(seg.id)}
+                className={`rounded-lg border p-2.5 space-y-2 transition-colors ${
+                  isSelected
+                    ? 'border-sky-500/65 bg-[#121722]'
+                    : 'border-[#262C38] bg-[#0F1115] hover:border-[#323A4A]'
+                }`}
               >
-                {/* Row 1: Title + Duration + Preview + Delete */}
+                {/* Row 1: Title + Duration + Apply Range + Preview + Delete */}
                 <div className="flex items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1.5 min-w-0 flex-1">
                     <input
@@ -188,7 +199,7 @@ export function ExportSegmentsPanel({
                       aria-label={`导出视频 ${idx} 名称`}
                       value={seg.title}
                       onChange={(e) => onUpdateSegment(seg.id, { title: e.target.value })}
-                      className="px-2 py-0.5 rounded bg-[#161A22] border border-[#272D39] text-xs font-medium text-[#F1F5F9] w-24 focus:outline-none focus:border-sky-400"
+                      className="px-2 py-0.5 rounded bg-[#161A22] border border-[#272D39] text-xs font-medium text-[#F1F5F9] w-20 focus:outline-none focus:border-sky-400"
                     />
                     <span className="font-mono tabular-nums text-[10px] text-[#7D899D] whitespace-nowrap">
                       {formatTimecode(segDuration)}
@@ -196,10 +207,28 @@ export function ExportSegmentsPanel({
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
+                    {onApplySelectionToSegment && (
+                      <button
+                        type="button"
+                        disabled={!hasSelectionRange}
+                        aria-label={`将当前选段设为 ${seg.title} 首尾帧`}
+                        title="一键将「设起点 / 设终点」选段填入本段首尾帧"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onApplySelectionToSegment(seg.id);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] font-medium text-sky-300 hover:bg-sky-500/25 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                      >
+                        套用选段
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="播放预览该导出片段"
-                      onClick={() => onPlayRange(seg.start, seg.end)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onPlayRange(seg.start, seg.end);
+                      }}
                       className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#181D26] border border-[#2A3140] text-[10px] text-sky-300 hover:bg-[#222936] cursor-pointer"
                     >
                       <Play className="w-2.5 h-2.5" aria-hidden="true" />
@@ -209,7 +238,10 @@ export function ExportSegmentsPanel({
                       <button
                         type="button"
                         aria-label={`删除 ${seg.title}`}
-                        onClick={() => onDeleteSegment(seg.id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSegment(seg.id);
+                        }}
                         className="p-1 rounded text-[#8894A8] hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" aria-hidden="true" />
@@ -218,67 +250,37 @@ export function ExportSegmentsPanel({
                   </div>
                 </div>
 
-                {/* Row 2: 首帧 & 尾帧 Inputs (Wheel +/-1 frame + Set to Current Frame) */}
+                {/* Row 2: Read-Only 首帧 & 尾帧 (prevent accidental edits; synced from Tab 1) */}
                 <div className="grid grid-cols-2 gap-1.5">
-                  <div className="rounded bg-[#141820] border border-[#232834] px-2 py-1.5 space-y-1">
+                  <div className="rounded bg-[#12161E] border border-[#202633] px-2 py-1.5 space-y-1">
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-[10px] text-[#94A3B8]">首帧</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const clamped = Math.min(seg.end - minGap, currentSnapped);
-                          onUpdateSegment(seg.id, { start: Math.max(0, clamped) });
-                        }}
-                        className="text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
-                      >
-                        设当前
-                      </button>
+                      <span className="text-[10px] text-[#64748B]">只读</span>
                     </div>
-                    <FrameInput
-                      ariaLabel={`${seg.title} 首帧`}
-                      value={seg.start}
-                      fps={safeFps}
-                      minTime={0}
-                      maxTime={Math.max(0, seg.end - minGap)}
-                      onChange={(next) => {
-                        if (next !== null) {
-                          onUpdateSegment(seg.id, { start: next });
-                        }
-                      }}
-                      className="w-full text-[11px] py-0.5"
-                    />
+                    <div
+                      aria-label={`${seg.title} 首帧`}
+                      data-testid={`export-seg-${idx}-start-frame`}
+                      className="w-full px-2 py-0.5 rounded bg-[#0C0F14] border border-[#1E2430] font-mono tabular-nums text-[11px] font-medium text-[#CBD5E1] select-text"
+                    >
+                      {startFrame}
+                    </div>
                     <div className="font-mono tabular-nums text-[10px] text-[#64748B]">
                       {formatTimecode(seg.start)}
                     </div>
                   </div>
 
-                  <div className="rounded bg-[#141820] border border-[#232834] px-2 py-1.5 space-y-1">
+                  <div className="rounded bg-[#12161E] border border-[#202633] px-2 py-1.5 space-y-1">
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-[10px] text-[#94A3B8]">尾帧</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const clamped = Math.max(seg.start + minGap, currentSnapped);
-                          onUpdateSegment(seg.id, { end: Math.min(probe.duration, clamped) });
-                        }}
-                        className="text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
-                      >
-                        设当前
-                      </button>
+                      <span className="text-[10px] text-[#64748B]">只读</span>
                     </div>
-                    <FrameInput
-                      ariaLabel={`${seg.title} 尾帧`}
-                      value={seg.end}
-                      fps={safeFps}
-                      minTime={Math.min(probe.duration, seg.start + minGap)}
-                      maxTime={probe.duration}
-                      onChange={(next) => {
-                        if (next !== null) {
-                          onUpdateSegment(seg.id, { end: next });
-                        }
-                      }}
-                      className="w-full text-[11px] py-0.5"
-                    />
+                    <div
+                      aria-label={`${seg.title} 尾帧`}
+                      data-testid={`export-seg-${idx}-end-frame`}
+                      className="w-full px-2 py-0.5 rounded bg-[#0C0F14] border border-[#1E2430] font-mono tabular-nums text-[11px] font-medium text-[#CBD5E1] select-text"
+                    >
+                      {endFrame}
+                    </div>
                     <div className="font-mono tabular-nums text-[10px] text-[#64748B]">
                       {formatTimecode(seg.end)}
                     </div>
@@ -300,7 +302,7 @@ export function ExportSegmentsPanel({
                       )}
                     </div>
                     <span className="text-[10px] text-[#8894A8] truncate max-w-[90px]">
-                      {seg.coverName || '未设封面'}
+                      {seg.coverName || (isAudioOnly ? '未设画面封面' : '未设封面')}
                     </span>
                   </div>
 
@@ -318,20 +320,22 @@ export function ExportSegmentsPanel({
                       <ImagePlus className="w-2.5 h-2.5" aria-hidden="true" />
                       封面图
                     </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      aria-label={`${seg.title} 截取首帧作封面`}
-                      onClick={() =>
-                        onCaptureCoverFrame(
-                          seg.id,
-                          Math.min(seg.end - 0.02, seg.start + 0.05),
-                        )
-                      }
-                      className="px-1.5 py-0.5 rounded border border-[#2C3443] bg-[#181D26] text-[10px] text-[#CBD5E1] hover:bg-[#222936] cursor-pointer"
-                    >
-                      截首帧
-                    </button>
+                    {!isAudioOnly && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        aria-label={`${seg.title} 截取首帧作封面`}
+                        onClick={() =>
+                          onCaptureCoverFrame(
+                            seg.id,
+                            Math.min(seg.end - 0.02, seg.start + 0.05),
+                          )
+                        }
+                        className="px-1.5 py-0.5 rounded border border-[#2C3443] bg-[#181D26] text-[10px] text-[#CBD5E1] hover:bg-[#222936] cursor-pointer"
+                      >
+                        截首帧
+                      </button>
+                    )}
                     {(seg.coverId || seg.coverPreviewUrl) && (
                       <button
                         type="button"

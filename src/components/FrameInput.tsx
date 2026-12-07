@@ -9,6 +9,7 @@ interface FrameInputProps {
   placeholder?: string;
   ariaLabel: string;
   allowEmpty?: boolean;
+  disabled?: boolean;
   onChange: (nextTime: number | null) => void;
   className?: string;
 }
@@ -21,6 +22,7 @@ export function FrameInput({
   placeholder = '帧数',
   ariaLabel,
   allowEmpty = false,
+  disabled = false,
   onChange,
   className = '',
 }: FrameInputProps) {
@@ -32,8 +34,8 @@ export function FrameInput({
   const latestFrameRef = useRef<number | null>(
     value !== null ? timeToFrame(value, fps) : null,
   );
-  const propsRef = useRef({ value, fps, minTime, maxTime, onChange, isFocused, draftText });
-  propsRef.current = { value, fps, minTime, maxTime, onChange, isFocused, draftText };
+  const propsRef = useRef({ value, fps, minTime, maxTime, disabled, onChange, isFocused, draftText });
+  propsRef.current = { value, fps, minTime, maxTime, disabled, onChange, isFocused, draftText };
 
   useEffect(() => {
     const nextFrame = value !== null ? timeToFrame(value, fps) : null;
@@ -75,10 +77,10 @@ export function FrameInput({
 
   useEffect(() => {
     const el = inputRef.current;
-    if (!el) return;
+    if (!el || disabled) return;
 
     const handleWheel = (e: WheelEvent) => {
-      if (e.deltaY === 0) return;
+      if (propsRef.current.disabled || e.deltaY === 0) return;
       e.preventDefault();
       e.stopPropagation();
       stepFrame(e.deltaY < 0 ? 1 : -1);
@@ -88,7 +90,7 @@ export function FrameInput({
     return () => {
       el.removeEventListener('wheel', handleWheel);
     };
-  }, [stepFrame]);
+  }, [disabled, stepFrame]);
 
   const commit = () => {
     const trimmed = draftText.trim();
@@ -126,10 +128,15 @@ export function FrameInput({
       ref={inputRef}
       type="text"
       inputMode="numeric"
+      disabled={disabled}
       aria-label={ariaLabel}
       value={draftText}
       placeholder={placeholder}
-      title={`按帧号设置（当前视频 ${fps}fps，支持鼠标滚轮或上下键每步 ±1 帧）`}
+      title={
+        disabled
+          ? '当前选段已锁定，解锁后可修改'
+          : `按帧号设置（当前视频 ${fps}fps，支持鼠标滚轮或上下键每步 ±1 帧）`
+      }
       onFocus={(e) => {
         setIsFocused(true);
         e.currentTarget.select();
@@ -156,7 +163,7 @@ export function FrameInput({
           e.currentTarget.blur();
         }
       }}
-      className={`font-mono tabular-nums text-xs rounded-md bg-[#0F1115] border border-[#2B3240] text-[#F1F5F9] placeholder-[#5B667A] focus:outline-none focus:border-sky-400 px-2 py-1 transition-colors cursor-ns-resize focus:cursor-text ${className}`}
+      className={`font-mono tabular-nums text-xs rounded-md bg-[#0F1115] border border-[#2B3240] text-[#F1F5F9] placeholder-[#5B667A] focus:outline-none focus:border-sky-400 px-2 py-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${disabled ? '' : 'cursor-ns-resize focus:cursor-text'} ${className}`}
     />
   );
 }

@@ -27,10 +27,12 @@ interface TimelinePanelProps {
 
 type DragInteraction =
   | { kind: 'scrub' }
-  | { kind: 'draft'; anchorTime: number }
+  | { kind: 'draft'; anchorTime: number; anchorClientX: number; hasDragged: boolean }
   | { kind: 'resize-start'; regionId: string; fixedEnd: number }
   | { kind: 'resize-end'; regionId: string; fixedStart: number }
   | { kind: 'move-region'; regionId: string; grabOffset: number; length: number };
+
+const WAVEFORM_DRAG_THRESHOLD_PX = 8;
 
 export function TimelinePanel({
   probe,
@@ -55,6 +57,7 @@ export function TimelinePanel({
   const dragRef = useRef<DragInteraction | null>(null);
 
   const duration = Math.max(0.1, probe.duration);
+  const isAudioOnly = probe.hasVideo === false;
 
   const timeFromClientX = useCallback(
     (clientX: number): number => {
@@ -147,6 +150,12 @@ export function TimelinePanel({
       if (drag.kind === 'scrub') {
         onSeekTo(t);
       } else if (drag.kind === 'draft') {
+        if (!drag.hasDragged) {
+          if (Math.abs(e.clientX - drag.anchorClientX) < WAVEFORM_DRAG_THRESHOLD_PX) {
+            return;
+          }
+          drag.hasDragged = true;
+        }
         const clamped = clampRegion(drag.anchorTime, t, duration, 0.05);
         onSetDraftRange(clamped);
       } else if (drag.kind === 'resize-start') {
@@ -177,8 +186,9 @@ export function TimelinePanel({
     };
   }, [duration, onSeekTo, onSetDraftRange, onUpdateRegion, timeFromClientX]);
 
-  // Build ruler ticks cleanly
-  const tickCount = Math.min(24, Math.max(6, Math.round(duration * zoom)));
+  // Build ruler ticks cleanly without overlapping long H:MM:SS.cc labels
+  const maxTicks = duration >= 3600 ? Math.round(10 * zoom) : Math.round(16 * zoom);
+  const tickCount = Math.min(Math.max(10, maxTicks), Math.max(6, Math.round(duration * zoom)));
   const tickStep = duration / tickCount;
   const ticks = Array.from({ length: tickCount + 1 }, (_, i) => i * tickStep);
 
@@ -303,7 +313,7 @@ export function TimelinePanel({
             时间刻度
           </div>
           <div className="h-12 border-b border-[#212631] px-2.5 flex items-center text-xs font-medium text-[#CBD5E1]">
-            视频原轨
+            {isAudioOnly ? '音频分段' : '视频原轨'}
           </div>
           <div className="flex-1 px-2.5 flex items-center text-xs font-medium text-sky-300">
             音频波形
@@ -348,7 +358,9 @@ export function TimelinePanel({
               <div className="w-full h-full bg-[#1C2330] border-y border-[#2E384B] flex items-center px-3 overflow-hidden relative">
                 {exportSegments.length <= 1 && (
                   <span className="text-[11px] text-[#9FB0C7] truncate">
-                    原始画面轨道（{probe.width}×{probe.height} · 仅保留未剪除部分）
+                    {isAudioOnly
+                      ? `原始音频轨道（${(probe.audioCodec || 'MP3').toUpperCase()} · 仅保留未剪除部分）`
+                      : `原始画面轨道（${probe.width}×${probe.height} · 仅保留未剪除部分）`}
                   </span>
                 )}
                 {exportSegments.length > 1 &&
@@ -394,8 +406,12 @@ export function TimelinePanel({
                 if (e.button !== 0) return;
                 const t = timeFromClientX(e.clientX);
                 onSelectRegion(null);
-                dragRef.current = { kind: 'draft', anchorTime: t };
-                onSetDraftRange({ start: t, end: Math.min(duration, t + 0.05) });
+                dragRef.current = {
+                  kind: 'draft',
+                  anchorTime: t,
+                  anchorClientX: e.clientX,
+                  hasDragged: false,
+                };
                 onSeekTo(t);
               }}
               className="flex-1 min-h-[100px] bg-[#0D1015] relative cursor-crosshair overflow-hidden"

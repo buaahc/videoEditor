@@ -30,6 +30,33 @@ export function frameToTime(
   return roundTime(clamped);
 }
 
+export const AUDIO_WHEEL_STEP_SECONDS = 0.04;
+
+export function stepTimeValue(
+  current: number | null,
+  deltaSteps: number,
+  stepSeconds = AUDIO_WHEEL_STEP_SECONDS,
+  minTime = 0,
+  maxTime = Number.POSITIVE_INFINITY,
+): number {
+  const safeStep = Number.isFinite(stepSeconds) && stepSeconds > 0 ? stepSeconds : AUDIO_WHEEL_STEP_SECONDS;
+  const safeMax = Math.max(minTime, maxTime);
+  const base = current !== null && Number.isFinite(current) ? current : minTime;
+  const next = roundTime(base + deltaSteps * safeStep);
+  return roundTime(Math.max(minTime, Math.min(safeMax, next)));
+}
+
+export function applyRangeToSegmentBounds(
+  rawStart: number,
+  rawEnd: number,
+  duration: number,
+  fps: number,
+): TimeInterval {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 25;
+  const minGap = Math.max(0.04, roundTime(1 / safeFps));
+  return clampRegion(rawStart, rawEnd, duration, minGap);
+}
+
 export function formatTimecode(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return '00:00.00';
@@ -243,12 +270,13 @@ export function appendSplitSegment<
   duration: number,
   fps: number,
   playheadTime?: number,
+  titlePrefix = '视频',
 ): Array<T | { title: string; start: number; end: number }> {
   const safeDuration = Math.max(0.1, roundTime(duration));
-  const nextTitle = `视频${segments.length}`;
+  const nextTitle = `${titlePrefix}${segments.length}`;
 
   if (segments.length === 0) {
-    return [{ title: '视频0', start: 0, end: safeDuration }];
+    return [{ title: `${titlePrefix}0`, start: 0, end: safeDuration }];
   }
 
   const lastIndex = segments.length - 1;

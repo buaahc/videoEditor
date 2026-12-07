@@ -55,6 +55,7 @@ interface RegisteredMedia {
 interface ExportedMedia {
   path: string;
   fileName: string;
+  mimeType: string;
 }
 
 interface RegisteredCover {
@@ -118,14 +119,20 @@ async function probeVideoFile(
       width?: number;
       height?: number;
       r_frame_rate?: string;
+      disposition?: { attached_pic?: number };
     }>;
   };
 
-  const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+  // Ignore embedded album art (attached_pic) in MP3/M4A files when checking for a real video stream
+  const videoStream = parsed.streams?.find(
+    (s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1,
+  );
   const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
 
-  if (!videoStream) {
-    throw new Error('该文件不包含视频流，请上传有效的视频文件（MP4 / MOV / MKV / WebM）');
+  if (!videoStream && !audioStream) {
+    throw new Error(
+      '该文件不包含有效的音视频流，请上传有效的视频或音频文件（MP4 / MOV / MKV / WebM / MP3 / WAV / M4A）',
+    );
   }
 
   return {
@@ -134,11 +141,12 @@ async function probeVideoFile(
     serverPath: path.resolve(filePath),
     fileSize: stats.size,
     duration: Number(parsed.format?.duration || 0),
-    width: Number(videoStream.width || 0),
-    height: Number(videoStream.height || 0),
-    fps: parseFrameRate(videoStream.r_frame_rate),
-    videoCodec: videoStream.codec_name || 'unknown',
+    width: Number(videoStream?.width || 0),
+    height: Number(videoStream?.height || 0),
+    fps: videoStream ? parseFrameRate(videoStream.r_frame_rate) : 25,
+    videoCodec: videoStream?.codec_name || 'none',
     audioCodec: audioStream?.codec_name || null,
+    hasVideo: Boolean(videoStream),
     hasAudio: Boolean(audioStream),
     bitrate: Number(parsed.format?.bit_rate || 0),
     isDemo,
@@ -670,7 +678,11 @@ async function startServer() {
       }
       const media = mediaRegistry.get(fileId);
       if (!media || !fs.existsSync(media.path)) {
-        res.status(404).json({ error: '找不到视频文件' });
+        res.status(404).json({ error: '找不到媒体文件' });
+        return;
+      }
+      if (media.probe.hasVideo === false) {
+        res.status(400).json({ error: '纯音频文件无法截取视频帧，请上传自定义封面图' });
         return;
       }
       const safeTs = Math.max(
@@ -744,15 +756,20 @@ async function startServer() {
       const coverImagePath =
         coverRecord && fs.existsSync(coverRecord.path) ? coverRecord.path : undefined;
 
+      const isAudioOnly = media.probe.hasVideo === false;
+      const outExt = '.mp4';
+      const outMime = 'video/mp4';
+
       const exportId = crypto.randomUUID();
       const baseName = path.basename(media.originalName, path.extname(media.originalName));
-      const outFileName = `${baseName}_局部处理.mp4`;
-      const outPath = path.join(EXPORT_DIR, `${exportId}.mp4`);
+      const outFileName = `${baseName}_局部处理${outExt}`;
+      const outPath = path.join(EXPORT_DIR, `${exportId}${outExt}`);
 
       const plan = buildFfmpegArgs({
         inputPath: media.path,
         outputPath: outPath,
         duration: media.probe.duration,
+        hasVideo: !isAudioOnly,
         hasAudio: media.probe.hasAudio,
         regions: validRegions,
         aspectRatio: aspectRatio || 'original',
@@ -766,6 +783,7 @@ async function startServer() {
       exportRegistry.set(exportId, {
         path: outPath,
         fileName: outFileName,
+        mimeType: outMime,
       });
 
       res.json({
@@ -777,6 +795,8 @@ async function startServer() {
         duration: plan.outputDuration,
         isLosslessVideoCopy: plan.isLosslessVideoCopy,
         summary: plan.summary,
+        mimeType: outMime,
+        isAudioOnly: false,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : '导出处理失败';
@@ -816,6 +836,10 @@ async function startServer() {
         return;
       }
 
+      const isAudioOnly = media.probe.hasVideo === false;
+      const outExt = '.mp4';
+      const outMime = 'video/mp4';
+
       const validRegions = Array.isArray(regions) ? regions : [];
       const baseName = path.basename(media.originalName, path.extname(media.originalName));
       const results: BatchExportItemResult[] = [];
@@ -829,13 +853,14 @@ async function startServer() {
           coverRecord && fs.existsSync(coverRecord.path) ? coverRecord.path : undefined;
 
         const exportId = crypto.randomUUID();
-        const outFileName = `${baseName}_${cleanTitle}.mp4`;
-        const outPath = path.join(EXPORT_DIR, `${exportId}.mp4`);
+        const outFileName = `${baseName}_${cleanTitle}${outExt}`;
+        const outPath = path.join(EXPORT_DIR, `${exportId}${outExt}`);
 
         const plan = buildFfmpegArgs({
           inputPath: media.path,
           outputPath: outPath,
           duration: media.probe.duration,
+          hasVideo: !isAudioOnly,
           hasAudio: media.probe.hasAudio,
           regions: validRegions,
           clipStart: Number(seg.start),
@@ -851,6 +876,7 @@ async function startServer() {
         exportRegistry.set(exportId, {
           path: outPath,
           fileName: outFileName,
+          mimeType: outMime,
         });
 
         results.push({
@@ -864,6 +890,8 @@ async function startServer() {
           duration: plan.outputDuration,
           isLosslessVideoCopy: plan.isLosslessVideoCopy,
           summary: plan.summary,
+          mimeType: outMime,
+          isAudioOnly: false,
         });
       }
 
@@ -880,7 +908,7 @@ async function startServer() {
       res.status(404).json({ error: '导出文件不存在或已清理' });
       return;
     }
-    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Type', item.mimeType || 'video/mp4');
     res.setHeader('Cache-Control', 'no-store');
     res.sendFile(path.resolve(item.path));
   });
@@ -891,7 +919,7 @@ async function startServer() {
       res.status(404).json({ error: '导出文件不存在或已清理' });
       return;
     }
-    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Type', item.mimeType || 'video/mp4');
     res.setHeader('Cache-Control', 'no-store');
     res.download(path.resolve(item.path), item.fileName);
   });

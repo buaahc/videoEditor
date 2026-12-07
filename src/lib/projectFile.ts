@@ -45,6 +45,7 @@ export interface ProjectSourceVideoMeta {
   width: number;
   height: number;
   fps: number;
+  hasVideo?: boolean;
   isDemo?: boolean;
 }
 
@@ -239,6 +240,7 @@ export function serializeProjectFile(input: SerializeProjectInput): VoiceBlurPro
       width: input.probe.width,
       height: input.probe.height,
       fps: input.probe.fps,
+      ...(input.probe.hasVideo === false ? { hasVideo: false } : {}),
       ...(input.probe.isDemo ? { isDemo: true } : {}),
     },
     regions: input.regions.map((r) => ({
@@ -314,6 +316,7 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
     width: Number.isFinite(Number(src.width)) ? Math.max(0, Number(src.width)) : 0,
     height: Number.isFinite(Number(src.height)) ? Math.max(0, Number(src.height)) : 0,
     fps: Number.isFinite(Number(src.fps)) && Number(src.fps) > 0 ? Number(src.fps) : 30,
+    ...(src.hasVideo === false ? { hasVideo: false } : {}),
     ...(src.isDemo === true ? { isDemo: true } : {}),
   };
 

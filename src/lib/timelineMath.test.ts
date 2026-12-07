@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUDIO_WHEEL_STEP_SECONDS,
   appendSplitSegment,
+  applyRangeToSegmentBounds,
   buildEqualSplitSegments,
   clampRegion,
   computeKeptSegments,
@@ -14,6 +16,7 @@ import {
   mergeIntervals,
   parseTimecode,
   projectRegionsToSubrange,
+  stepTimeValue,
   timeToFrame,
 } from './timelineMath.ts';
 import type { AudioRegion, TranscriptSegment } from './types.ts';
@@ -152,3 +155,44 @@ test('getActiveRegionAtTime and intensityToCutoffHz behave deterministically', (
   assert.equal(getActiveRegionAtTime(3.0, regions), null);
   assert.ok(intensityToCutoffHz(1.0) < intensityToCutoffHz(0.2));
 });
+
+test('stepTimeValue steps cleanly in 0.04s (25fps equivalent) increments and clamps bounds', () => {
+  assert.equal(AUDIO_WHEEL_STEP_SECONDS, 0.04);
+
+  // Starting from null defaults to minTime (0) then steps by +0.04s
+  assert.equal(stepTimeValue(null, 1, 0.04, 0, 12), 0.04);
+  assert.equal(stepTimeValue(null, -1, 0.04, 0, 12), 0);
+
+  // 25 consecutive +0.04s steps equal exact 1.00s without floating-point drift
+  let cursor = 0;
+  for (let i = 0; i < 25; i++) {
+    cursor = stepTimeValue(cursor, 1, 0.04, 0, 12);
+  }
+  assert.equal(cursor, 1);
+  assert.equal(formatTimecode(cursor), '00:01.00');
+
+  // Stepping down by 1 tick returns 0.96s
+  cursor = stepTimeValue(cursor, -1, 0.04, 0, 12);
+  assert.equal(cursor, 0.96);
+  assert.equal(formatTimecode(cursor), '00:00.96');
+
+  // Clamps cleanly at min and max bounds
+  assert.equal(stepTimeValue(0.02, -1, 0.04, 0, 12), 0);
+  assert.equal(stepTimeValue(11.98, 1, 0.04, 0, 12), 12);
+  assert.equal(stepTimeValue(2.0, -1, 0.04, 1.99, 12), 1.99);
+});
+
+test('applyRangeToSegmentBounds preserves 25fps audio times and clamps cleanly', () => {
+  const exact = applyRangeToSegmentBounds(0.12, 2.08, 12.04, 25);
+  assert.deepEqual(exact, { start: 0.12, end: 2.08 });
+  assert.equal(timeToFrame(exact.start, 25), 3);
+  assert.equal(timeToFrame(exact.end, 25), 52);
+
+  // Reversed or out-of-bounds endpoints get ordered and clamped
+  assert.deepEqual(applyRangeToSegmentBounds(9.04, 5.0, 12.04, 25), { start: 5.0, end: 9.04 });
+  assert.deepEqual(applyRangeToSegmentBounds(-1, 20, 12.04, 25), { start: 0, end: 12.04 });
+  // Enforces minimum 1-frame / 0.04s gap
+  assert.deepEqual(applyRangeToSegmentBounds(2.0, 2.0, 12.04, 25), { start: 2.0, end: 2.04 });
+});
+
+

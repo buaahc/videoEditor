@@ -25,7 +25,25 @@ import {
   serializeProjectFile,
   type VoiceBlurProjectFile,
 } from './lib/projectFile.ts';
-import { appendSplitSegment, clampRegion, roundTime } from './lib/timelineMath.ts';
+import {
+  appendSelectionSlot,
+  createDefaultSelectionSlots,
+  isSlotRangeValid,
+  MAX_SELECTION_SLOTS,
+  removeSelectionSlot,
+  resolveSlotPlaybackStart,
+  toggleSlotLockById,
+  updateEditableSlotById,
+  updateSlotById,
+  type RangeSelectionSlot,
+  type SelectionSlotTab,
+} from './lib/selectionSlots.ts';
+import {
+  appendSplitSegment,
+  applyRangeToSegmentBounds,
+  clampRegion,
+  roundTime,
+} from './lib/timelineMath.ts';
 import type {
   AspectFitMode,
   AudioRegion,
@@ -157,8 +175,16 @@ export default function App() {
   const [history, setHistory] = useState<AudioRegion[][]>([]);
   const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null);
   const [draftRange, setDraftRange] = useState<{ start: number; end: number } | null>(null);
-  const [inPoint, setInPoint] = useState<number | null>(null);
-  const [outPoint, setOutPoint] = useState<number | null>(null);
+  const [activeSlotTab, setActiveSlotTab] = useState<SelectionSlotTab>('export');
+  const [exportSlots, setExportSlots] = useState<RangeSelectionSlot[]>(() =>
+    createDefaultSelectionSlots(2, 'export'),
+  );
+  const [activeExportSlotId, setActiveExportSlotId] = useState<string>('export-1');
+  const [processSlots, setProcessSlots] = useState<RangeSelectionSlot[]>(() =>
+    createDefaultSelectionSlots(2, 'process'),
+  );
+  const [activeProcessSlotId, setActiveProcessSlotId] = useState<string>('process-1');
+  const [playingSlotId, setPlayingSlotId] = useState<string | null>(null);
 
   const rangePlaybackRef = useRef<{ start: number; end: number } | null>(null);
   const [isRangePlaying, setIsRangePlaying] = useState(false);
@@ -184,6 +210,7 @@ export default function App() {
 
   // Main-UI multi-video split & cover configuration (defaults to 1 video: 视频0)
   const [exportSegments, setExportSegments] = useState<SplitSegmentInput[]>([]);
+  const [selectedExportSegmentId, setSelectedExportSegmentId] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>('original');
   const [aspectFit, setAspectFit] = useState<AspectFitMode>('contain');
   const [coverBusyId, setCoverBusyId] = useState<string | null>(null);
@@ -227,8 +254,6 @@ export default function App() {
       setRegions(previous);
       const last = previous[previous.length - 1] ?? null;
       setSelectedRegionId(last?.id ?? null);
-      setInPoint(last ? last.start : null);
-      setOutPoint(last ? last.end : null);
       setDraftRange(null);
       return h.slice(0, -1);
     });
@@ -237,6 +262,7 @@ export default function App() {
   const stopRangePlayback = useCallback(() => {
     rangePlaybackRef.current = null;
     setIsRangePlaying(false);
+    setPlayingSlotId(null);
   }, []);
 
   const resetProjectState = useCallback(() => {
@@ -246,13 +272,19 @@ export default function App() {
     }
     rangePlaybackRef.current = null;
     setIsRangePlaying(false);
+    setPlayingSlotId(null);
     setRegions([]);
     setHistory([]);
     setTranscript([]);
     setSelectedRegionId(null);
     setDraftRange(null);
-    setInPoint(null);
-    setOutPoint(null);
+    const freshExportSlots = createDefaultSelectionSlots(2, 'export');
+    const freshProcessSlots = createDefaultSelectionSlots(2, 'process');
+    setActiveSlotTab('export');
+    setExportSlots(freshExportSlots);
+    setActiveExportSlotId(freshExportSlots[0].id);
+    setProcessSlots(freshProcessSlots);
+    setActiveProcessSlotId(freshProcessSlots[0].id);
     setCurrentTime(0);
     setIsPlaying(false);
     setTranscribeError(null);
@@ -332,8 +364,6 @@ export default function App() {
 
       const firstRegion = reconciled.regions[0] ?? null;
       setSelectedRegionId(firstRegion?.id ?? null);
-      setInPoint(firstRegion ? firstRegion.start : null);
-      setOutPoint(firstRegion ? firstRegion.end : null);
 
       void rehydrateSegmentCovers(reconciled.exportSegments);
 
@@ -601,6 +631,7 @@ export default function App() {
         setCurrentTime(range.end);
         rangePlaybackRef.current = null;
         setIsRangePlaying(false);
+        setPlayingSlotId(null);
         return;
       }
       setCurrentTime(videoEl.currentTime);
@@ -619,8 +650,14 @@ export default function App() {
   );
 
   const addRegion = useCallback(
-    (rawStart: number, rawEnd: number, mode: EditMode, label?: string, source: 'manual' | 'ai' = 'manual') => {
-      if (!probe) return;
+    (
+      rawStart: number,
+      rawEnd: number,
+      mode: EditMode,
+      label?: string,
+      source: 'manual' | 'ai' = 'manual',
+    ): string | null => {
+      if (!probe) return null;
       const { start, end } = clampRegion(rawStart, rawEnd, probe.duration, 0.08);
       const defaultLabel =
         mode === 'cut'
@@ -644,9 +681,7 @@ export default function App() {
       };
       commitRegions((prev) => [...prev, newRegion].sort((a, b) => a.start - b.start));
       setSelectedRegionId(newRegion.id);
-      setDraftRange(null);
-      setInPoint(newRegion.start);
-      setOutPoint(newRegion.end);
+      return newRegion.id;
     },
     [commitRegions, probe],
   );
@@ -656,187 +691,382 @@ export default function App() {
       setRegions((prev) =>
         prev.map((r) => (r.id === id ? { ...r, ...patch } : r)),
       );
-      if (id === selectedRegionId) {
-        if (patch.start !== undefined) setInPoint(patch.start);
-        if (patch.end !== undefined) setOutPoint(patch.end);
-      }
     },
-    [selectedRegionId],
+    [],
   );
 
-  const handleSelectRegion = useCallback(
-    (id: string | null) => {
-      setSelectedRegionId(id);
-      if (id) {
-        const found = regions.find((r) => r.id === id);
-        if (found) {
-          setDraftRange(null);
-          setInPoint(found.start);
-          setOutPoint(found.end);
-        }
-      }
-    },
-    [regions],
-  );
+  const handleSelectRegion = useCallback((id: string | null) => {
+    setSelectedRegionId(id);
+  }, []);
 
   const handleDeleteRegion = useCallback(
     (id: string) => {
       commitRegions((prev) => prev.filter((r) => r.id !== id));
       if (selectedRegionId === id) {
         setSelectedRegionId(null);
-        setInPoint(null);
-        setOutPoint(null);
       }
     },
     [commitRegions, selectedRegionId],
   );
 
-  const handleSetInPoint = useCallback(() => {
-    const t = Math.round(currentTime * 100) / 100;
-    if (selectedRegion) {
-      if (t < selectedRegion.end - 0.05) {
-        handleUpdateRegion(selectedRegion.id, { start: t });
-        setDraftRange(null);
-        return;
-      }
-      setSelectedRegionId(null);
-      setInPoint(t);
-      setOutPoint(null);
-      setDraftRange(null);
-      return;
-    }
-    const resolvedEnd = outPoint ?? draftRange?.end ?? null;
-    setInPoint(t);
-    if (resolvedEnd !== null && resolvedEnd > t && probe) {
-      setDraftRange(clampRegion(t, resolvedEnd, probe.duration, 0.05));
-    } else {
-      setDraftRange(null);
-    }
-  }, [currentTime, draftRange?.end, handleUpdateRegion, outPoint, probe, selectedRegion]);
+  const currentSlots = activeSlotTab === 'export' ? exportSlots : processSlots;
+  const currentActiveSlotId =
+    activeSlotTab === 'export' ? activeExportSlotId : activeProcessSlotId;
 
-  const handleSetOutPoint = useCallback(() => {
-    const t = Math.round(currentTime * 100) / 100;
-    if (selectedRegion) {
-      if (t > selectedRegion.start + 0.05) {
-        handleUpdateRegion(selectedRegion.id, { end: t });
-        setDraftRange(null);
-        return;
-      }
-      setSelectedRegionId(null);
-      setInPoint(null);
-      setOutPoint(t);
-      setDraftRange(null);
-      return;
-    }
-    const resolvedStart = inPoint ?? draftRange?.start ?? null;
-    setOutPoint(t);
-    if (resolvedStart !== null && t > resolvedStart && probe) {
-      setDraftRange(clampRegion(resolvedStart, t, probe.duration, 0.05));
-    } else {
-      setDraftRange(null);
-    }
-  }, [currentTime, draftRange?.start, handleUpdateRegion, inPoint, probe, selectedRegion]);
-
-  const handleChangeInPoint = useCallback(
-    (next: number | null) => {
-      if (selectedRegion) {
-        if (next === null) return;
-        const clampedStart = Math.max(0, Math.min(selectedRegion.end - 0.05, next));
-        handleUpdateRegion(selectedRegion.id, { start: clampedStart });
-        seekTo(clampedStart);
-        setDraftRange(null);
-        return;
-      }
-      const resolvedEnd = outPoint ?? draftRange?.end ?? null;
-      setInPoint(next);
-      if (next !== null) {
-        seekTo(next);
-        if (resolvedEnd !== null && resolvedEnd > next && probe) {
-          setDraftRange(clampRegion(next, resolvedEnd, probe.duration, 0.05));
-          return;
-        }
-      }
-      setDraftRange(null);
-    },
-    [draftRange?.end, handleUpdateRegion, outPoint, probe, seekTo, selectedRegion],
+  const activeSlot = useMemo(
+    () => currentSlots.find((s) => s.id === currentActiveSlotId) ?? currentSlots[0],
+    [currentActiveSlotId, currentSlots],
   );
 
-  const handleChangeOutPoint = useCallback(
-    (next: number | null) => {
-      if (selectedRegion) {
-        if (next === null) return;
-        const maxDur = probe?.duration ?? next;
-        const clampedEnd = Math.min(maxDur, Math.max(selectedRegion.start + 0.05, next));
-        handleUpdateRegion(selectedRegion.id, { end: clampedEnd });
-        seekTo(clampedEnd);
+  const activeExportSlot = useMemo(
+    () => exportSlots.find((s) => s.id === activeExportSlotId) ?? exportSlots[0],
+    [activeExportSlotId, exportSlots],
+  );
+
+  const syncDraftForSlot = useCallback(
+    (slot: Pick<RangeSelectionSlot, 'start' | 'end'>) => {
+      if (probe && isSlotRangeValid(slot)) {
+        setDraftRange(clampRegion(slot.start!, slot.end!, probe.duration, 0.05));
+      } else {
         setDraftRange(null);
-        return;
       }
-      const resolvedStart = inPoint ?? draftRange?.start ?? null;
-      setOutPoint(next);
-      if (next !== null) {
-        seekTo(next);
-        if (resolvedStart !== null && next > resolvedStart && probe) {
-          setDraftRange(clampRegion(resolvedStart, next, probe.duration, 0.05));
-          return;
+    },
+    [probe],
+  );
+
+  const handleChangeSlotTab = useCallback(
+    (tab: SelectionSlotTab) => {
+      setActiveSlotTab(tab);
+      const targetSlots = tab === 'export' ? exportSlots : processSlots;
+      const targetActiveId = tab === 'export' ? activeExportSlotId : activeProcessSlotId;
+      const targetSlot = targetSlots.find((s) => s.id === targetActiveId) ?? targetSlots[0];
+      if (targetSlot) {
+        syncDraftForSlot(targetSlot);
+      } else {
+        setDraftRange(null);
+      }
+    },
+    [activeExportSlotId, activeProcessSlotId, exportSlots, processSlots, syncDraftForSlot],
+  );
+
+  const setActiveSlotIdForCurrentTab = useCallback(
+    (slotId: string) => {
+      if (activeSlotTab === 'export') {
+        setActiveExportSlotId(slotId);
+      } else {
+        setActiveProcessSlotId(slotId);
+      }
+    },
+    [activeSlotTab],
+  );
+
+  const handleSelectSlot = useCallback(
+    (slotId: string) => {
+      setActiveSlotIdForCurrentTab(slotId);
+      const found = currentSlots.find((s) => s.id === slotId);
+      if (found) {
+        syncDraftForSlot(found);
+      }
+    },
+    [currentSlots, setActiveSlotIdForCurrentTab, syncDraftForSlot],
+  );
+
+  const handleAddSlot = useCallback(() => {
+    if (currentSlots.length >= MAX_SELECTION_SLOTS) return;
+    const nextId = `${activeSlotTab}-${createId()}`;
+    const res = appendSelectionSlot(currentSlots, nextId);
+    if (!res.addedId) return;
+    if (activeSlotTab === 'export') {
+      setExportSlots(res.slots);
+      setActiveExportSlotId(nextId);
+    } else {
+      setProcessSlots(res.slots);
+      setActiveProcessSlotId(nextId);
+    }
+    setDraftRange(null);
+  }, [activeSlotTab, currentSlots]);
+
+  const handleRemoveSlot = useCallback(
+    (slotId: string) => {
+      const res = removeSelectionSlot(currentSlots, slotId, currentActiveSlotId);
+      if (!res.removedSlot) return;
+
+      if (activeSlotTab === 'export') {
+        setExportSlots(res.slots);
+      } else {
+        setProcessSlots(res.slots);
+        const linkedId = res.removedSlot.linkedRegionId;
+        if (linkedId) {
+          commitRegions((prev) => prev.filter((r) => r.id !== linkedId));
+          if (selectedRegionId === linkedId) {
+            setSelectedRegionId(null);
+          }
         }
       }
-      setDraftRange(null);
+
+      if (res.nextActiveId !== currentActiveSlotId) {
+        setActiveSlotIdForCurrentTab(res.nextActiveId);
+        const nextActive = res.slots.find((s) => s.id === res.nextActiveId);
+        if (nextActive) {
+          syncDraftForSlot(nextActive);
+        }
+      }
+      if (playingSlotId === slotId) {
+        stopRangePlayback();
+      }
     },
-    [draftRange?.start, handleUpdateRegion, inPoint, probe, seekTo, selectedRegion],
+    [
+      activeSlotTab,
+      commitRegions,
+      currentActiveSlotId,
+      currentSlots,
+      playingSlotId,
+      selectedRegionId,
+      setActiveSlotIdForCurrentTab,
+      stopRangePlayback,
+      syncDraftForSlot,
+    ],
+  );
+
+  const updateCurrentTabSlots = useCallback(
+    (updater: (prev: RangeSelectionSlot[]) => RangeSelectionSlot[]) => {
+      if (activeSlotTab === 'export') {
+        setExportSlots(updater);
+      } else {
+        setProcessSlots(updater);
+      }
+    },
+    [activeSlotTab],
+  );
+
+  const handleToggleSlotLock = useCallback(
+    (slotId: string) => {
+      setActiveSlotIdForCurrentTab(slotId);
+      updateCurrentTabSlots((prev) => toggleSlotLockById(prev, slotId));
+    },
+    [setActiveSlotIdForCurrentTab, updateCurrentTabSlots],
+  );
+
+  const handleRenameSlot = useCallback(
+    (slotId: string, nextName: string) => {
+      const target = currentSlots.find((s) => s.id === slotId);
+      if (!target || target.locked) return;
+      const next = updateEditableSlotById(currentSlots, slotId, { name: nextName });
+      updateCurrentTabSlots(() => next);
+      if (
+        activeSlotTab === 'process' &&
+        target.linkedRegionId &&
+        nextName.trim().length > 0
+      ) {
+        const trimmed = nextName.trim();
+        setRegions((prev) =>
+          prev.map((r) => (r.id === target.linkedRegionId ? { ...r, label: trimmed } : r)),
+        );
+      }
+    },
+    [activeSlotTab, currentSlots, updateCurrentTabSlots],
+  );
+
+  const handleSetSlotInPoint = useCallback(
+    (slotId: string) => {
+      const target = currentSlots.find((s) => s.id === slotId);
+      if (!target || target.locked) return;
+      const t = Math.round(currentTime * 100) / 100;
+      setActiveSlotIdForCurrentTab(slotId);
+      const next = updateEditableSlotById(currentSlots, slotId, { start: t });
+      updateCurrentTabSlots(() => next);
+      const updated = next.find((s) => s.id === slotId);
+      if (updated) syncDraftForSlot(updated);
+    },
+    [currentSlots, currentTime, setActiveSlotIdForCurrentTab, syncDraftForSlot, updateCurrentTabSlots],
+  );
+
+  const handleSetSlotOutPoint = useCallback(
+    (slotId: string) => {
+      const target = currentSlots.find((s) => s.id === slotId);
+      if (!target || target.locked) return;
+      const t = Math.round(currentTime * 100) / 100;
+      setActiveSlotIdForCurrentTab(slotId);
+      const next = updateEditableSlotById(currentSlots, slotId, { end: t });
+      updateCurrentTabSlots(() => next);
+      const updated = next.find((s) => s.id === slotId);
+      if (updated) syncDraftForSlot(updated);
+    },
+    [currentSlots, currentTime, setActiveSlotIdForCurrentTab, syncDraftForSlot, updateCurrentTabSlots],
+  );
+
+  const handleChangeSlotInPoint = useCallback(
+    (slotId: string, nextVal: number | null) => {
+      const target = currentSlots.find((s) => s.id === slotId);
+      if (!target || target.locked) return;
+      setActiveSlotIdForCurrentTab(slotId);
+      if (nextVal !== null) {
+        seekTo(nextVal);
+      }
+      const next = updateEditableSlotById(currentSlots, slotId, { start: nextVal });
+      updateCurrentTabSlots(() => next);
+      const updated = next.find((s) => s.id === slotId);
+      if (updated) syncDraftForSlot(updated);
+    },
+    [currentSlots, seekTo, setActiveSlotIdForCurrentTab, syncDraftForSlot, updateCurrentTabSlots],
+  );
+
+  const handleChangeSlotOutPoint = useCallback(
+    (slotId: string, nextVal: number | null) => {
+      const target = currentSlots.find((s) => s.id === slotId);
+      if (!target || target.locked) return;
+      setActiveSlotIdForCurrentTab(slotId);
+      if (nextVal !== null) {
+        seekTo(nextVal);
+      }
+      const next = updateEditableSlotById(currentSlots, slotId, { end: nextVal });
+      updateCurrentTabSlots(() => next);
+      const updated = next.find((s) => s.id === slotId);
+      if (updated) syncDraftForSlot(updated);
+    },
+    [currentSlots, seekTo, setActiveSlotIdForCurrentTab, syncDraftForSlot, updateCurrentTabSlots],
   );
 
   const handleTimelineDraftRange = useCallback(
     (range: { start: number; end: number } | null) => {
       setDraftRange(range);
-      if (range) {
-        setInPoint(range.start);
-        setOutPoint(range.end);
-      } else {
-        setInPoint(null);
-        setOutPoint(null);
+      if (!activeSlot || activeSlot.locked) return;
+      const targetId = activeSlot.id;
+      updateCurrentTabSlots((prev) =>
+        updateEditableSlotById(
+          prev,
+          targetId,
+          range ? { start: range.start, end: range.end } : { start: null, end: null },
+        ),
+      );
+    },
+    [activeSlot, updateCurrentTabSlots],
+  );
+
+  const handlePlaySlotRange = useCallback(
+    (slotId: string) => {
+      if (isRangePlaying && playingSlotId === slotId) {
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+        stopRangePlayback();
+        return;
       }
+      if (!probe) return;
+      const slot = currentSlots.find((s) => s.id === slotId);
+      if (!slot || !isSlotRangeValid(slot)) return;
+      setActiveSlotIdForCurrentTab(slotId);
+      syncDraftForSlot(slot);
+      const playheadTime = videoRef.current ? videoRef.current.currentTime : currentTime;
+      const { start: clampedStart, end: clampedEnd } = clampRegion(
+        slot.start!,
+        slot.end!,
+        probe.duration,
+        0.05,
+      );
+      const playbackStart = resolveSlotPlaybackStart(clampedStart, clampedEnd, playheadTime);
+      setPlayingSlotId(slotId);
+      playRange(playbackStart, clampedEnd);
+    },
+    [
+      currentSlots,
+      currentTime,
+      isRangePlaying,
+      playRange,
+      playingSlotId,
+      probe,
+      setActiveSlotIdForCurrentTab,
+      stopRangePlayback,
+      syncDraftForSlot,
+    ],
+  );
+
+  const handleReplaySlotRange = useCallback(
+    (slotId: string) => {
+      if (!probe) return;
+      const slot = currentSlots.find((s) => s.id === slotId);
+      if (!slot || !isSlotRangeValid(slot)) return;
+      setActiveSlotIdForCurrentTab(slotId);
+      syncDraftForSlot(slot);
+      const { start: clampedStart, end: clampedEnd } = clampRegion(
+        slot.start!,
+        slot.end!,
+        probe.duration,
+        0.05,
+      );
+      setPlayingSlotId(slotId);
+      playRange(clampedStart, clampedEnd);
+    },
+    [currentSlots, playRange, probe, setActiveSlotIdForCurrentTab, syncDraftForSlot],
+  );
+
+  const handleSelectSlotTargetExportSegment = useCallback(
+    (slotId: string, segmentId: string) => {
+      setActiveExportSlotId(slotId);
+      setExportSlots((prev) =>
+        updateSlotById(prev, slotId, { targetExportSegmentId: segmentId }),
+      );
+      setSelectedExportSegmentId(segmentId);
     },
     [],
   );
 
-  const handlePlayInOutRange = useCallback(() => {
-    if (isRangePlaying) {
-      if (videoRef.current && !videoRef.current.paused) {
-        videoRef.current.pause();
-      }
-      stopRangePlayback();
-      return;
-    }
-    const start = inPoint ?? draftRange?.start ?? null;
-    const end = outPoint ?? draftRange?.end ?? null;
-    if (start !== null && end !== null && end > start + 0.01) {
-      playRange(start, end);
-    }
-  }, [draftRange, inPoint, isRangePlaying, outPoint, playRange, stopRangePlayback]);
-
-  const handleQuickMarkAtPlayhead = useCallback(
-    (mode: EditMode) => {
+  const handleMarkSlotRange = useCallback(
+    (slotId: string, mode: EditMode) => {
       if (!probe) return;
-      if (selectedRegion) {
-        handleUpdateRegion(selectedRegion.id, { mode });
+      setActiveProcessSlotId(slotId);
+      const slotIndex = processSlots.findIndex((s) => s.id === slotId);
+      const slot = slotIndex >= 0 ? processSlots[slotIndex] : undefined;
+      const hasValid = Boolean(slot && isSlotRangeValid(slot));
+      const rawStart = hasValid ? slot!.start! : Math.max(0, currentTime);
+      const rawEnd = hasValid ? slot!.end! : Math.min(probe.duration, rawStart + 1.5);
+      const clamped = clampRegion(rawStart, rawEnd, probe.duration, 0.08);
+      const resolvedLabel =
+        slot?.name.trim() ||
+        (slotIndex >= 0 ? `选段${slotIndex + 1}` : mode === 'cut' ? '剪除片段' : '模糊语音');
+
+      const existingRegion = slot?.linkedRegionId
+        ? regions.find((r) => r.id === slot.linkedRegionId)
+        : undefined;
+
+      if (existingRegion) {
+        const nextStart = hasValid ? clamped.start : existingRegion.start;
+        const nextEnd = hasValid ? clamped.end : existingRegion.end;
+        const changed =
+          existingRegion.mode !== mode ||
+          existingRegion.label !== resolvedLabel ||
+          Math.abs(existingRegion.start - nextStart) > 0.005 ||
+          Math.abs(existingRegion.end - nextEnd) > 0.005;
+
+        if (changed) {
+          commitRegions((prev) =>
+            prev
+              .map((r) =>
+                r.id === existingRegion.id
+                  ? {
+                      ...r,
+                      mode,
+                      start: nextStart,
+                      end: nextEnd,
+                      label: resolvedLabel,
+                    }
+                  : r,
+              )
+              .sort((a, b) => a.start - b.start),
+          );
+        }
+        setSelectedRegionId(existingRegion.id);
         return;
       }
-      const startCandidate = inPoint ?? draftRange?.start ?? null;
-      const endCandidate = outPoint ?? draftRange?.end ?? null;
-      if (
-        startCandidate !== null &&
-        endCandidate !== null &&
-        endCandidate > startCandidate + 0.01
-      ) {
-        addRegion(startCandidate, endCandidate, mode);
-        return;
+
+      const createdId = addRegion(clamped.start, clamped.end, mode, resolvedLabel, 'manual');
+      if (createdId) {
+        setProcessSlots((prev) =>
+          updateSlotById(prev, slotId, { linkedRegionId: createdId }),
+        );
       }
-      const start = Math.max(0, currentTime);
-      const end = Math.min(probe.duration, start + 1.5);
-      addRegion(start, end, mode);
     },
-    [addRegion, currentTime, draftRange, handleUpdateRegion, inPoint, outPoint, probe, selectedRegion],
+    [addRegion, commitRegions, currentTime, probe, processSlots, regions],
   );
 
   const handleRunTranscribe = useCallback(async () => {
@@ -891,9 +1121,6 @@ export default function App() {
       });
       commitRegions((prev) => [...prev, ...additions].sort((a, b) => a.start - b.start));
       setSelectedRegionId(additions[0].id);
-      setDraftRange(null);
-      setInPoint(additions[0].start);
-      setOutPoint(additions[0].end);
       seekTo(additions[0].start);
     },
     [commitRegions, probe, seekTo],
@@ -975,13 +1202,32 @@ export default function App() {
     [probe, regions],
   );
 
+  const resolvedTargetExportSegmentId = useMemo(() => {
+    if (
+      selectedExportSegmentId &&
+      exportSegments.some((seg) => seg.id === selectedExportSegmentId)
+    ) {
+      return selectedExportSegmentId;
+    }
+    return exportSegments[0]?.id ?? null;
+  }, [exportSegments, selectedExportSegmentId]);
+
+  const activeOrFirstValidExportSlot = useMemo(() => {
+    if (activeExportSlot && isSlotRangeValid(activeExportSlot)) return activeExportSlot;
+    return exportSlots.find((s) => isSlotRangeValid(s)) ?? null;
+  }, [activeExportSlot, exportSlots]);
+
+  const hasValidInOutSelection = Boolean(activeOrFirstValidExportSlot);
+
   const handleAddExportSegment = useCallback(() => {
     if (!probe) return;
+    const nextId = createId();
     setExportSegments((prev) =>
       appendSplitSegment(prev, probe.duration, probe.fps, currentTime).map((item) =>
-        'id' in item ? item : { id: createId(), ...item },
+        'id' in item ? item : { id: nextId, ...item },
       ),
     );
+    setSelectedExportSegmentId(nextId);
   }, [currentTime, probe]);
 
   const handleUpdateExportSegment = useCallback(
@@ -991,6 +1237,32 @@ export default function App() {
       );
     },
     [],
+  );
+
+  const handleApplySlotToExportSegment = useCallback(
+    (slotId: string, segmentId: string) => {
+      if (!probe) return;
+      const slot = exportSlots.find((s) => s.id === slotId);
+      if (!slot || !isSlotRangeValid(slot)) return;
+      const { start, end } = applyRangeToSegmentBounds(
+        slot.start!,
+        slot.end!,
+        probe.duration,
+        probe.fps,
+      );
+      handleUpdateExportSegment(segmentId, { start, end });
+      setSelectedExportSegmentId(segmentId);
+      setActiveExportSlotId(slotId);
+    },
+    [exportSlots, handleUpdateExportSegment, probe],
+  );
+
+  const handleApplyActiveSelectionToExportSegment = useCallback(
+    (segmentId: string) => {
+      if (!activeOrFirstValidExportSlot) return;
+      handleApplySlotToExportSegment(activeOrFirstValidExportSlot.id, segmentId);
+    },
+    [activeOrFirstValidExportSlot, handleApplySlotToExportSegment],
   );
 
   const handleDeleteExportSegment = useCallback((id: string) => {
@@ -1384,10 +1656,10 @@ export default function App() {
         togglePlay();
       } else if (e.code === 'KeyI') {
         e.preventDefault();
-        handleSetInPoint();
+        if (activeSlot) handleSetSlotInPoint(activeSlot.id);
       } else if (e.code === 'KeyO') {
         e.preventDefault();
-        handleSetOutPoint();
+        if (activeSlot) handleSetSlotOutPoint(activeSlot.id);
       } else if (e.code === 'ArrowLeft') {
         e.preventDefault();
         stepTime(-0.1);
@@ -1402,9 +1674,10 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    activeSlot,
     handleDeleteRegion,
-    handleSetInPoint,
-    handleSetOutPoint,
+    handleSetSlotInPoint,
+    handleSetSlotOutPoint,
     probe,
     selectedRegionId,
     stepTime,
@@ -1419,9 +1692,9 @@ export default function App() {
       <input
         ref={replaceInputRef}
         type="file"
-        accept="video/*,.mp4,.mov,.mkv,.webm,.avi"
+        accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.avi,.mp3,.wav,.m4a,.aac,.ogg,.flac"
         className="sr-only"
-        aria-label="更换本地视频文件"
+        aria-label="更换本地音视频文件"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleFileSelected(file);
@@ -1471,9 +1744,9 @@ export default function App() {
           errorMessage={mediaError}
         />
       ) : (
-        <main className="flex-1 min-h-0 flex flex-col">
+        <main className="flex-1 min-h-0 flex flex-col lg:overflow-hidden">
           {/* Upper 3-column Studio Workspace */}
-          <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row lg:overflow-hidden">
             <TranscriptPanel
               transcript={transcript}
               regions={regions}
@@ -1492,27 +1765,43 @@ export default function App() {
             <VideoMonitor
               videoRef={videoRef}
               videoUrl={videoUrl}
+              isAudioOnly={probe.hasVideo === false}
+              fileName={probe.fileName}
+              audioCodec={probe.audioCodec}
+              bitrate={probe.bitrate}
               currentTime={currentTime}
               duration={probe.duration}
               fps={probe.fps}
               isPlaying={isPlaying}
               isRangePlaying={isRangePlaying}
+              playingSlotId={playingSlotId}
               previewProcessed={previewProcessed}
               regions={regions}
-              inPoint={inPoint}
-              outPoint={outPoint}
-              draftRange={draftRange}
-              selectedRegion={selectedRegion}
+              activeSlotTab={activeSlotTab}
+              exportSlotCount={exportSlots.length}
+              processSlotCount={processSlots.length}
+              selectionSlots={currentSlots}
+              activeSlotId={activeSlot?.id ?? currentActiveSlotId}
+              exportSegments={exportSegments}
               onTogglePlay={togglePlay}
               onSeekTo={seekTo}
               onStepTime={stepTime}
               onTogglePreviewMode={setPreviewProcessed}
-              onSetInPoint={handleSetInPoint}
-              onSetOutPoint={handleSetOutPoint}
-              onChangeInPoint={handleChangeInPoint}
-              onChangeOutPoint={handleChangeOutPoint}
-              onPlayInOutRange={handlePlayInOutRange}
-              onQuickMarkAtPlayhead={handleQuickMarkAtPlayhead}
+              onChangeSlotTab={handleChangeSlotTab}
+              onSelectSlot={handleSelectSlot}
+              onToggleSlotLock={handleToggleSlotLock}
+              onRenameSlot={handleRenameSlot}
+              onAddSlot={handleAddSlot}
+              onRemoveSlot={handleRemoveSlot}
+              onSetSlotInPoint={handleSetSlotInPoint}
+              onSetSlotOutPoint={handleSetSlotOutPoint}
+              onChangeSlotInPoint={handleChangeSlotInPoint}
+              onChangeSlotOutPoint={handleChangeSlotOutPoint}
+              onPlaySlotRange={handlePlaySlotRange}
+              onReplaySlotRange={handleReplaySlotRange}
+              onSelectSlotTargetExportSegment={handleSelectSlotTargetExportSegment}
+              onApplySlotToExportSegment={handleApplySlotToExportSegment}
+              onMarkSlotRange={handleMarkSlotRange}
               onLoadedMetadata={() => {
                 if (videoRef.current && videoRef.current.duration > 0) {
                   setProbe((prev) =>
@@ -1544,6 +1833,8 @@ export default function App() {
                   probe={probe}
                   currentTime={currentTime}
                   exportSegments={exportSegments}
+                  selectedSegmentId={resolvedTargetExportSegmentId}
+                  hasSelectionRange={hasValidInOutSelection}
                   aspectRatio={aspectRatio}
                   aspectFit={aspectFit}
                   coverBusyId={coverBusyId}
@@ -1551,6 +1842,8 @@ export default function App() {
                   onChangeAspectRatio={setAspectRatio}
                   onChangeAspectFit={setAspectFit}
                   onAddSegment={handleAddExportSegment}
+                  onSelectSegment={setSelectedExportSegmentId}
+                  onApplySelectionToSegment={handleApplyActiveSelectionToExportSegment}
                   onUpdateSegment={handleUpdateExportSegment}
                   onDeleteSegment={handleDeleteExportSegment}
                   onPlayRange={playRange}

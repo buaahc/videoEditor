@@ -4,6 +4,7 @@ import {
   Download,
   Film,
   Loader2,
+  Music,
   RotateCcw,
   X,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ export interface BatchExportRequest {
 
 interface ExportModalProps {
   isOpen: boolean;
+  isAudioOnly?: boolean;
   exportSegments: SplitSegmentInput[];
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
@@ -48,9 +50,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-async function fetchValidatedVideoBlob(
+async function fetchValidatedMediaBlob(
   url: string,
   expectedSize: number,
+  fallbackMime: string,
   onProgress: (pct: number) => void,
 ): Promise<Blob> {
   const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
@@ -59,8 +62,12 @@ async function fetchValidatedVideoBlob(
   }
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('text/html') || contentType.includes('application/json')) {
-    throw new Error('服务器返回了非视频响应，无法保存');
+    throw new Error('服务器返回了非媒体响应，无法保存');
   }
+  const resolvedMime =
+    contentType.startsWith('audio/') || contentType.startsWith('video/')
+      ? contentType.split(';')[0].trim()
+      : fallbackMime;
 
   const headerLen = Number(res.headers.get('content-length') || 0);
   const totalBytes = headerLen > 0 ? headerLen : expectedSize;
@@ -71,7 +78,7 @@ async function fetchValidatedVideoBlob(
       throw new Error(`下载文件大小异常（仅 ${blob.size} 字节）`);
     }
     onProgress(100);
-    return new Blob([blob], { type: 'video/mp4' });
+    return new Blob([blob], { type: resolvedMime });
   }
 
   const reader = res.body.getReader();
@@ -90,14 +97,14 @@ async function fetchValidatedVideoBlob(
     }
   }
 
-  if (received === 0 || (expectedSize >= 32 * 1024 && received < expectedSize * 0.5)) {
+  if (received === 0 || (expectedSize >= 4096 && received < expectedSize * 0.5)) {
     throw new Error(
       `下载数据不完整（预期 ${formatBytes(expectedSize)}，实际仅收到 ${formatBytes(received)}）`,
     );
   }
 
   onProgress(100);
-  return new Blob(chunks as BlobPart[], { type: 'video/mp4' });
+  return new Blob(chunks as BlobPart[], { type: resolvedMime });
 }
 
 function triggerBlobDownload(blobUrl: string, fileName: string) {
@@ -112,6 +119,7 @@ function triggerBlobDownload(blobUrl: string, fileName: string) {
 
 export function ExportModal({
   isOpen,
+  isAudioOnly = false,
   exportSegments,
   aspectRatio,
   aspectFit,
@@ -163,6 +171,15 @@ export function ExportModal({
 
   if (!isOpen) return null;
 
+  const effectiveAudioOnly =
+    isAudioOnly ||
+    Boolean(exportResult?.isAudioOnly) ||
+    Boolean(exportResult?.fileName.toLowerCase().endsWith('.mp3')) ||
+    Boolean(batchResults?.[0]?.isAudioOnly) ||
+    Boolean(batchResults?.[0]?.fileName.toLowerCase().endsWith('.mp3'));
+  const mediaUnit = effectiveAudioOnly ? '音频' : '视频';
+  const formatExtLabel = effectiveAudioOnly ? 'MP3' : 'MP4';
+
   const handleSaveSingleVideo = async () => {
     if (!exportResult) return;
     if (readyBlobUrl) {
@@ -172,19 +189,23 @@ export function ExportModal({
     setIsDownloading(true);
     setDownloadPct(0);
     setDownloadError(null);
+    const fallbackMime =
+      exportResult.mimeType || (effectiveAudioOnly ? 'audio/mpeg' : 'video/mp4');
     try {
       let blob: Blob;
       try {
-        blob = await fetchValidatedVideoBlob(
+        blob = await fetchValidatedMediaBlob(
           exportResult.downloadUrl,
           exportResult.fileSize,
+          fallbackMime,
           setDownloadPct,
         );
       } catch (primaryErr) {
         if (exportResult.previewUrl && exportResult.previewUrl !== exportResult.downloadUrl) {
-          blob = await fetchValidatedVideoBlob(
+          blob = await fetchValidatedMediaBlob(
             exportResult.previewUrl,
             exportResult.fileSize,
+            fallbackMime,
             setDownloadPct,
           );
         } else {
@@ -195,7 +216,7 @@ export function ExportModal({
       setReadyBlobUrl(blobUrl);
       triggerBlobDownload(blobUrl, exportResult.fileName);
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : '保存视频文件失败，请重试');
+      setDownloadError(err instanceof Error ? err.message : `保存${mediaUnit}文件失败，请重试`);
     } finally {
       setIsDownloading(false);
     }
@@ -209,13 +230,28 @@ export function ExportModal({
     }
     setBatchDownloadingId(item.id);
     setDownloadError(null);
+    const fallbackMime =
+      item.mimeType ||
+      (item.isAudioOnly || item.fileName.toLowerCase().endsWith('.mp3')
+        ? 'audio/mpeg'
+        : 'video/mp4');
     try {
       let blob: Blob;
       try {
-        blob = await fetchValidatedVideoBlob(item.downloadUrl, item.fileSize, () => {});
+        blob = await fetchValidatedMediaBlob(
+          item.downloadUrl,
+          item.fileSize,
+          fallbackMime,
+          () => {},
+        );
       } catch (primaryErr) {
         if (item.previewUrl && item.previewUrl !== item.downloadUrl) {
-          blob = await fetchValidatedVideoBlob(item.previewUrl, item.fileSize, () => {});
+          blob = await fetchValidatedMediaBlob(
+            item.previewUrl,
+            item.fileSize,
+            fallbackMime,
+            () => {},
+          );
         } else {
           throw primaryErr;
         }
@@ -258,7 +294,9 @@ export function ExportModal({
         {/* Header */}
         <div className="px-6 py-4 border-b border-[#242A36] flex items-center justify-between shrink-0">
           <h2 id="export-modal-title" className="font-display text-base font-semibold text-[#F8FAFC]">
-            {isMulti ? `导出与保存 (${exportSegments.length} 个视频)` : '导出并保存处理后的视频'}
+            {isMulti
+              ? `导出与保存 (${exportSegments.length} 个${mediaUnit})`
+              : `导出并保存处理后的${mediaUnit}`}
           </h2>
           <button
             type="button"
@@ -277,13 +315,17 @@ export function ExportModal({
               <Loader2 className="w-8 h-8 text-sky-400 animate-spin mb-4" aria-hidden="true" />
               <p className="text-sm font-medium text-[#F1F5F9] mb-1">
                 {isMulti
-                  ? `正在分割并生成 ${exportSegments.length} 个视频…`
-                  : '正在处理视频并完整封装输出…'}
+                  ? `正在分割并生成 ${exportSegments.length} 个${mediaUnit}…`
+                  : `正在处理${mediaUnit}并完整封装输出…`}
               </p>
               <p className="text-xs text-[#8894A8]">
-                正在同步应用语音模糊/剪除、统一比例（{ratioLabel}
-                {aspectRatio !== 'original' ? ` · ${aspectFit === 'contain' ? '黑边保留' : '裁剪铺满'}` : ''}
-                ）与分段封面，请稍候
+                {effectiveAudioOnly
+                  ? '正在同步应用语音模糊/剪除并输出 MP3 音频，请稍候'
+                  : `正在同步应用语音模糊/剪除、统一比例（${ratioLabel}${
+                      aspectRatio !== 'original'
+                        ? ` · ${aspectFit === 'contain' ? '黑边保留' : '裁剪铺满'}`
+                        : ''
+                    }）与分段封面，请稍候`}
               </p>
             </div>
           )}
@@ -316,29 +358,41 @@ export function ExportModal({
             </div>
           )}
 
-          {/* Single Video Result */}
+          {/* Single Media Result */}
           {!isExporting && exportResult && (
             <div className="space-y-4">
               <div className="flex items-start gap-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5">
                 <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <p className="text-xs font-semibold text-emerald-200">
-                    视频处理完成，可预览并下载保存
+                    {mediaUnit}处理完成，可{effectiveAudioOnly ? '试听' : '预览'}并下载保存
                   </p>
                   <p className="text-xs text-emerald-100/80 mt-1">{exportResult.summary}</p>
                 </div>
               </div>
 
-              {exportResult.previewUrl && (
-                <div className="rounded-lg overflow-hidden border border-[#272D39] bg-black">
-                  <video
-                    src={exportResult.previewUrl}
-                    controls
-                    playsInline
-                    className="w-full max-h-[240px] object-contain"
-                  />
-                </div>
-              )}
+              {exportResult.previewUrl &&
+                (effectiveAudioOnly ? (
+                  <div className="rounded-lg border border-[#272D39] bg-[#0D1016] p-4 flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-sky-500/15 border border-sky-500/35 flex items-center justify-center shrink-0 text-sky-400">
+                      <Music className="w-5 h-5" aria-hidden="true" />
+                    </div>
+                    <audio
+                      src={exportResult.previewUrl}
+                      controls
+                      className="w-full h-9"
+                    />
+                  </div>
+                ) : (
+                  <div className="rounded-lg overflow-hidden border border-[#272D39] bg-black">
+                    <video
+                      src={exportResult.previewUrl}
+                      controls
+                      playsInline
+                      className="w-full max-h-[240px] object-contain"
+                    />
+                  </div>
+                ))}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
                 <span className="truncate max-w-[260px] text-[#E2E8F0]">{exportResult.fileName}</span>
@@ -374,7 +428,7 @@ export function ExportModal({
                     className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    点击保存 MP4 ({formatBytes(exportResult.fileSize)})
+                    点击保存 {formatExtLabel} ({formatBytes(exportResult.fileSize)})
                   </a>
                 ) : (
                   <button
@@ -391,7 +445,7 @@ export function ExportModal({
                     ) : (
                       <>
                         <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        下载保存 MP4
+                        下载保存 {formatExtLabel}
                       </>
                     )}
                   </button>
@@ -407,10 +461,12 @@ export function ExportModal({
                 <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <p className="text-xs font-semibold text-emerald-200">
-                    批量分割处理完成，共生成 {batchResults.length} 个视频
+                    批量分割处理完成，共生成 {batchResults.length} 个{mediaUnit}
                   </p>
                   <p className="text-xs text-emerald-100/80 mt-1">
-                    统一比例：{ratioLabel} · 已自动保留各段内语音模糊/消音与对应封面
+                    {effectiveAudioOnly
+                      ? '格式：MP3 (192kbps) · 已自动保留各段内语音模糊/消音与剪除设置'
+                      : `统一比例：${ratioLabel} · 已自动保留各段内语音模糊/消音与对应封面`}
                   </p>
                 </div>
               </div>
@@ -419,6 +475,10 @@ export function ExportModal({
                 {batchResults.map((item, idx) => {
                   const cachedUrl = batchBlobUrls[item.id];
                   const isBusy = batchDownloadingId === item.id;
+                  const itemIsAudio =
+                    effectiveAudioOnly ||
+                    Boolean(item.isAudioOnly) ||
+                    item.fileName.toLowerCase().endsWith('.mp3');
                   return (
                     <div
                       key={item.id}
@@ -432,6 +492,8 @@ export function ExportModal({
                               alt={`${item.title} 封面`}
                               className="w-full h-full object-cover"
                             />
+                          ) : itemIsAudio ? (
+                            <Music className="w-5 h-5 text-sky-400" aria-hidden="true" />
                           ) : item.previewUrl ? (
                             <video
                               src={item.previewUrl}
@@ -443,13 +505,20 @@ export function ExportModal({
                             <Film className="w-4 h-4 text-[#64748B]" aria-hidden="true" />
                           )}
                         </div>
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <div className="text-xs font-medium text-[#F1F5F9] truncate">
                             #{idx + 1} · {item.fileName}
                           </div>
                           <div className="text-[11px] text-[#8894A8] font-mono tabular-nums mt-0.5">
                             {formatTimecode(item.duration)} · {formatBytes(item.fileSize)}
                           </div>
+                          {itemIsAudio && item.previewUrl && (
+                            <audio
+                              src={item.previewUrl}
+                              controls
+                              className="mt-1.5 w-full max-w-[260px] h-7"
+                            />
+                          )}
                         </div>
                       </div>
 
@@ -508,7 +577,7 @@ export function ExportModal({
                   {isDownloadingAll ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      正在保存全部视频…
+                      正在保存全部{mediaUnit}…
                     </>
                   ) : (
                     <>

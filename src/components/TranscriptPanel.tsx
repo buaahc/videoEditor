@@ -50,10 +50,10 @@ export function TranscriptPanel({
   return (
     <aside
       aria-label="语音定位与标记列表"
-      className="w-full lg:w-[300px] xl:w-[320px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#242934] bg-[#14171E] flex flex-col min-h-0"
+      className="w-full lg:w-[300px] xl:w-[320px] shrink-0 border-b lg:border-b-0 lg:border-r border-[#242934] bg-[#14171E] flex flex-col min-h-0 lg:h-full overflow-hidden"
     >
       {/* Top: Transcript & Keyword Search */}
-      <div className="p-4 border-b border-[#242934]">
+      <div className="p-3.5 border-b border-[#242934] shrink-0">
         <div className="flex items-center justify-between gap-2 mb-3">
           <h2 className="font-display text-xs font-semibold text-[#E2E8F0]">
             语音定位与关键词搜索
@@ -111,7 +111,13 @@ export function TranscriptPanel({
       </div>
 
       {/* Middle: Transcript segments */}
-      <div className="flex-1 min-h-[140px] max-h-[240px] lg:max-h-none overflow-y-auto p-3 border-b border-[#242934] space-y-1.5">
+      <div
+        className={`overflow-y-auto p-3 border-b border-[#242934] space-y-1.5 ${
+          transcript.length === 0
+            ? 'shrink-0 max-h-[120px]'
+            : 'flex-1 min-h-[84px] lg:min-h-0 max-h-[240px] lg:max-h-none pb-4'
+        }`}
+      >
         {transcript.length === 0 ? (
           <div className="py-6 px-2 text-center text-xs text-[#6E7A8E] leading-relaxed">
             暂无语音文本记录。可直接点击上方“AI 语音识别”，或在下方波形图上拖动框选需要模糊的语音时段。
@@ -160,7 +166,7 @@ export function TranscriptPanel({
       </div>
 
       {/* Bottom: Marked Regions Queue */}
-      <div className="p-4 border-b border-[#242934] flex items-center justify-between">
+      <div className="px-4 py-2.5 border-b border-[#242934] flex items-center justify-between shrink-0">
         <h2 className="font-display text-xs font-semibold text-[#E2E8F0]">
           已标记处理区间
         </h2>
@@ -169,7 +175,10 @@ export function TranscriptPanel({
         </span>
       </div>
 
-      <div className="flex-1 min-h-[120px] max-h-[240px] lg:max-h-[280px] overflow-y-auto p-3 space-y-1.5">
+      <div
+        data-testid="marked-regions-list"
+        className="flex-1 min-h-[120px] lg:min-h-0 max-h-[260px] lg:max-h-none overflow-y-auto px-3 pt-2.5 pb-4 space-y-1.5"
+      >
         {regions.length === 0 ? (
           <div className="py-5 px-2 text-center text-xs text-[#6E7A8E] leading-relaxed">
             尚未标记任何模糊或剪除片段。可在下方波形轨拖拽选区添加。

@@ -216,20 +216,22 @@ export function SaveProjectModal({
             </p>
           </div>
 
-          {/* Recorded Source Video Path */}
+          {/* Recorded Source Media Path */}
           <div className="space-y-1.5">
             <label
               htmlFor="save-project-video-path-input"
               className="block text-xs font-medium text-[#CBD5E1]"
             >
-              关联原视频路径（导入工程时自动读取或醒目提示）
+              {probe.hasVideo === false
+                ? '关联原音频路径（导入工程时自动读取或醒目提示）'
+                : '关联原视频路径（导入工程时自动读取或醒目提示）'}
             </label>
             <input
               id="save-project-video-path-input"
               type="text"
               value={videoPathInput}
               onChange={(e) => setVideoPathInput(e.target.value)}
-              placeholder="如 D:\素材\01_视频.mp4"
+              placeholder={probe.hasVideo === false ? '如 D:\\素材\\录音.mp3' : '如 D:\\素材\\01_视频.mp4'}
               className="w-full px-3 py-2 rounded-lg bg-[#0F1115] border border-[#2C3342] font-mono text-xs text-[#E2E8F0] focus:outline-none focus:border-sky-500"
             />
           </div>

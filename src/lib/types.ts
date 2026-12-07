@@ -34,6 +34,7 @@ export interface VideoProbeInfo {
   fps: number;
   videoCodec: string;
   audioCodec: string | null;
+  hasVideo?: boolean;
   hasAudio: boolean;
   bitrate: number;
   isDemo?: boolean;
@@ -50,6 +51,8 @@ export interface ExportResult {
   duration: number;
   isLosslessVideoCopy: boolean;
   summary: string;
+  mimeType?: string;
+  isAudioOnly?: boolean;
 }
 
 export interface SplitSegmentInput {

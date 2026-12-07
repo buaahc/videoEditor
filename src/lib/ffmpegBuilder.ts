@@ -23,6 +23,7 @@ export interface BuildFfmpegOptions {
   inputPath: string;
   outputPath: string;
   duration: number;
+  hasVideo?: boolean;
   hasAudio: boolean;
   regions: AudioRegion[];
   clipStart?: number;
@@ -130,11 +131,167 @@ function buildAudioFilterChain(
   return steps.join(';');
 }
 
+function buildAudioToVideoFfmpegArgs(params: {
+  baseInputArgs: string[];
+  outputPath: string;
+  effectiveDuration: number;
+  isSubclip: boolean;
+  aspectRatio: ExportAspectRatio;
+  aspectFit: AspectFitMode;
+  cutRegions: AudioRegion[];
+  audioRegions: AudioRegion[];
+  coverImagePath?: string;
+}): BuiltFfmpegPlan {
+  const {
+    baseInputArgs,
+    outputPath,
+    effectiveDuration,
+    isSubclip,
+    aspectRatio,
+    aspectFit,
+    cutRegions,
+    audioRegions,
+    coverImagePath,
+  } = params;
+
+  const targetDims =
+    aspectRatio !== 'original' && ASPECT_DIMENSIONS[aspectRatio]
+      ? ASPECT_DIMENSIONS[aspectRatio]
+      : { width: 1920, height: 1080, label: '原比例默认 (1920×1080)' };
+
+  const filterParts: string[] = [];
+  let outputDuration = effectiveDuration;
+  let audioMapLabel = '0:a';
+
+  if (cutRegions.length === 0) {
+    if (audioRegions.length > 0) {
+      filterParts.push(buildAudioFilterChain('[0:a]', '[aout]', effectiveDuration, audioRegions));
+      audioMapLabel = '[aout]';
+    }
+  } else {
+    const keptSegments = computeKeptSegments(effectiveDuration, cutRegions);
+    if (keptSegments.length === 0) {
+      throw new Error('不能删除整段音频，请至少保留一部分有效内容');
+    }
+    outputDuration = roundTime(
+      keptSegments.reduce((sum, seg) => sum + (seg.end - seg.start), 0),
+    );
+
+    let audioSourceLabels: string[] = keptSegments.map(() => '[0:a]');
+    if (audioRegions.length > 0) {
+      filterParts.push(
+        buildAudioFilterChain('[0:a]', '[a_filtered]', effectiveDuration, audioRegions),
+      );
+      if (keptSegments.length > 1) {
+        const splitLabels = keptSegments.map((_, idx) => `[af${idx}]`);
+        filterParts.push(`[a_filtered]asplit=${keptSegments.length}${splitLabels.join('')}`);
+        audioSourceLabels = splitLabels;
+      } else {
+        audioSourceLabels = ['[a_filtered]'];
+      }
+    }
+
+    const concatInputs: string[] = [];
+    keptSegments.forEach((seg, idx) => {
+      const s = formatNum(seg.start);
+      const e = formatNum(seg.end);
+      filterParts.push(
+        `${audioSourceLabels[idx]}atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a${idx}]`,
+      );
+      concatInputs.push(`[a${idx}]`);
+    });
+
+    filterParts.push(`${concatInputs.join('')}concat=n=${keptSegments.length}:v=0:a=1[aout]`);
+    audioMapLabel = '[aout]';
+  }
+
+  const safeOutDuration = Math.max(0.1, roundTime(outputDuration));
+  const inputArgs = [...baseInputArgs];
+
+  if (coverImagePath) {
+    inputArgs.push(
+      '-loop',
+      '1',
+      '-framerate',
+      '30',
+      '-t',
+      formatNum(safeOutDuration),
+      '-i',
+      coverImagePath,
+    );
+    const scaleFilter =
+      aspectFit === 'cover'
+        ? `scale=${targetDims.width}:${targetDims.height}:force_original_aspect_ratio=increase,crop=${targetDims.width}:${targetDims.height},setsar=1`
+        : `scale=${targetDims.width}:${targetDims.height}:force_original_aspect_ratio=decrease,pad=${targetDims.width}:${targetDims.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`;
+    filterParts.push(
+      `[1:v]${scaleFilter},fps=30,trim=duration=${formatNum(safeOutDuration)},setpts=PTS-STARTPTS,format=yuv420p[vout]`,
+    );
+  } else {
+    filterParts.push(
+      `color=c=0x0F1115:s=${targetDims.width}x${targetDims.height}:r=30:d=${formatNum(safeOutDuration)},format=yuv420p[vout]`,
+    );
+  }
+
+  const args = [
+    ...inputArgs,
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    '[vout]',
+    '-map',
+    audioMapLabel,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-tune',
+    'stillimage',
+    '-crf',
+    '20',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-movflags',
+    '+faststart',
+    '-shortest',
+    outputPath,
+  ];
+
+  const ratioTag =
+    aspectRatio === 'original'
+      ? `默认 ${targetDims.width}×${targetDims.height}`
+      : `${aspectRatio} (${targetDims.width}×${targetDims.height})`;
+  const summaryParts: string[] = [`音频合成 MP4 视频（${ratioTag}）`];
+  if (isSubclip) {
+    summaryParts.push('精准分段输出');
+  }
+  if (cutRegions.length > 0) {
+    summaryParts.push(`已剪除 ${cutRegions.length} 处片段`);
+  }
+  if (audioRegions.length > 0) {
+    summaryParts.push(`局部处理 ${audioRegions.length} 处语音`);
+  }
+  if (coverImagePath) {
+    summaryParts.push('已使用封面图作为视频画面');
+  }
+
+  return {
+    args,
+    isLosslessVideoCopy: false,
+    summary: summaryParts.join('，'),
+    outputDuration,
+  };
+}
+
 export function buildFfmpegArgs(options: BuildFfmpegOptions): BuiltFfmpegPlan {
   const {
     inputPath,
     outputPath,
     duration,
+    hasVideo = true,
     hasAudio,
     regions,
     clipStart,
@@ -163,6 +320,27 @@ export function buildFfmpegArgs(options: BuildFfmpegOptions): BuiltFfmpegPlan {
     inputArgs.push('-i', inputPath);
   }
 
+  const cutRegions = activeRegions.filter((r) => r.mode === 'cut');
+  const audioRegions = activeRegions.filter((r) => r.mode !== 'cut');
+
+  // Audio-only input -> always synthesize and export MP4 video honoring aspectRatio & optional cover image
+  if (!hasVideo) {
+    if (!hasAudio) {
+      throw new Error('该文件不包含有效的音轨，无法导出');
+    }
+    return buildAudioToVideoFfmpegArgs({
+      baseInputArgs: inputArgs,
+      outputPath,
+      effectiveDuration,
+      isSubclip,
+      aspectRatio,
+      aspectFit,
+      cutRegions,
+      audioRegions,
+      coverImagePath,
+    });
+  }
+
   if (coverImagePath) {
     inputArgs.push('-i', coverImagePath);
   }
@@ -172,8 +350,6 @@ export function buildFfmpegArgs(options: BuildFfmpegOptions): BuiltFfmpegPlan {
     : [];
 
   const videoFilter = buildAspectFilter(aspectRatio, aspectFit);
-  const cutRegions = activeRegions.filter((r) => r.mode === 'cut');
-  const audioRegions = activeRegions.filter((r) => r.mode !== 'cut');
   const needsVideoReencode = isSubclip || cutRegions.length > 0 || Boolean(videoFilter);
 
   // Pure full-video stream copy when no edits, no aspect conversion, and not a subclip
