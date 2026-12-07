@@ -1,12 +1,68 @@
 import { useRef } from 'react';
-import { Film, ImagePlus, Play, Plus, Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clapperboard,
+  Film,
+  ImagePlus,
+  Play,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  findGeneratedDocumentaryForRange,
+  type GeneratedDocumentaryEntry,
+} from '../lib/documentaryCache.ts';
 import { formatTimecode, timeToFrame } from '../lib/timelineMath.ts';
 import type {
   AspectFitMode,
+  AudioRegion,
+  DocumentaryColorMode,
+  DocumentaryDensity,
   ExportAspectRatio,
   SplitSegmentInput,
   VideoProbeInfo,
 } from '../lib/types.ts';
+
+export const DOCUMENTARY_COLOR_OPTIONS: Array<{
+  value: DocumentaryColorMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'bw',
+    label: '黑白纪实',
+    desc: '经典黑白胶片档案纪录片风格',
+  },
+  {
+    value: 'color',
+    label: '写实彩色',
+    desc: '克制自然的写实纪录片彩色风格',
+  },
+];
+
+export const DOCUMENTARY_DENSITY_OPTIONS: Array<{
+  value: DocumentaryDensity;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'economy',
+    label: '省钱',
+    desc: '约 60s/张高清图（10分钟约 10 张图，每图独立缓推运镜不重复，省 60% 费用）',
+  },
+  {
+    value: 'balanced',
+    label: '适中',
+    desc: '约 40s/张高清图（10分钟约 15 张图，每图独立缓推运镜不重复）',
+  },
+  {
+    value: 'detailed',
+    label: '密集',
+    desc: '约 24s/张高清图（10分钟约 25 张图，画面切换更紧凑）',
+  },
+];
 
 export const ASPECT_RATIO_OPTIONS: Array<{
   value: ExportAspectRatio;
@@ -40,6 +96,15 @@ interface ExportSegmentsPanelProps {
   onUpdateSegment: (id: string, patch: Partial<SplitSegmentInput>) => void;
   onDeleteSegment: (id: string) => void;
   onPlayRange: (start: number, end: number) => void;
+  onGenerateDocumentarySegment?: (segmentId: string) => void;
+  onRegenerateDocumentarySegment?: (segmentId: string) => void;
+  documentaryColorMode?: DocumentaryColorMode;
+  onChangeDocumentaryColorMode?: (mode: DocumentaryColorMode) => void;
+  documentaryDensity?: DocumentaryDensity;
+  onChangeDocumentaryDensity?: (density: DocumentaryDensity) => void;
+  regions?: AudioRegion[];
+  generatedDocumentaries?: Record<string, GeneratedDocumentaryEntry>;
+  isGeneratingAiVideo?: boolean;
   onUploadCoverFile: (segmentId: string, file: File) => void;
   onCaptureCoverFrame: (segmentId: string, timestamp: number) => void;
 }
@@ -62,6 +127,15 @@ export function ExportSegmentsPanel({
   onUpdateSegment,
   onDeleteSegment,
   onPlayRange,
+  onGenerateDocumentarySegment,
+  onRegenerateDocumentarySegment,
+  documentaryColorMode = 'bw',
+  onChangeDocumentaryColorMode,
+  documentaryDensity = 'economy',
+  onChangeDocumentaryDensity,
+  regions = [],
+  generatedDocumentaries = {},
+  isGeneratingAiVideo = false,
   onUploadCoverFile,
   onCaptureCoverFrame,
 }: ExportSegmentsPanelProps) {
@@ -170,8 +244,80 @@ export function ExportSegmentsPanel({
           )}
         </div>
 
+        {/* Documentary Visual Tone Selector */}
+        {onChangeDocumentaryColorMode && (
+          <div
+            data-testid="documentary-color-selector"
+            className="rounded-lg border border-[#242936] bg-[#0F1115] p-2.5 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[#94A3B8]">AI 纪录片画风</span>
+              <span className="text-[10px] text-[#64748B]">按所选风格生成</span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label="AI 纪录片画风色调">
+              {DOCUMENTARY_COLOR_OPTIONS.map((opt) => {
+                const active = documentaryColorMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onChangeDocumentaryColorMode(opt.value)}
+                    className={`px-1.5 py-1 rounded border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
+                        : 'border-[#232935] bg-[#161A22] text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="text-[10px] text-[#6E7B91] leading-snug">
+              {DOCUMENTARY_COLOR_OPTIONS.find((o) => o.value === documentaryColorMode)?.desc}
+            </p>
+
+            {onChangeDocumentaryDensity && (
+              <div className="pt-1.5 border-t border-[#1D222D] space-y-1.5" data-testid="documentary-density-selector">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#94A3B8]">镜头密度</span>
+                  <span className="text-[10px] text-[#64748B]">一图一镜 · 不重复</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1" role="radiogroup" aria-label="AI 纪录片镜头密度">
+                  {DOCUMENTARY_DENSITY_OPTIONS.map((opt) => {
+                    const active = documentaryDensity === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onChangeDocumentaryDensity(opt.value)}
+                        className={`px-1 py-1 rounded border text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          active
+                            ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
+                            : 'border-[#232935] bg-[#161A22] text-[#94A3B8] hover:text-[#E2E8F0]'
+                        }`}
+                      >
+                        {opt.value === 'economy' ? '省钱' : opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[10px] text-[#6E7B91] leading-snug">
+                  {DOCUMENTARY_DENSITY_OPTIONS.find((o) => o.value === documentaryDensity)?.desc}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Segment Cards: 视频0, 视频1, ... */}
-        <div className="space-y-2 max-h-[280px] overflow-y-auto pr-0.5 pb-2">
+        <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5 pb-2">
           {exportSegments.map((seg, idx) => {
             const segDuration = Math.max(0, seg.end - seg.start);
             const isBusy = coverBusyId === seg.id;
@@ -179,11 +325,22 @@ export function ExportSegmentsPanel({
             const endFrame = timeToFrame(seg.end, safeFps);
 
             const isSelected = selectedSegmentId === seg.id;
+            const generatedDoc = findGeneratedDocumentaryForRange(generatedDocumentaries, {
+              clipStart: seg.start,
+              clipEnd: seg.end,
+              mediaDuration: probe.duration,
+              aspectRatio,
+              colorMode: documentaryColorMode,
+              density: documentaryDensity,
+              coverId: seg.coverId,
+              regions,
+            });
 
             return (
               <div
                 key={seg.id}
                 data-testid={`export-segment-card-${idx}`}
+                data-doc-status={generatedDoc ? 'generated' : 'idle'}
                 onClick={() => onSelectSegment?.(seg.id)}
                 className={`rounded-lg border p-2.5 space-y-2 transition-colors ${
                   isSelected
@@ -191,15 +348,15 @@ export function ExportSegmentsPanel({
                     : 'border-[#262C38] bg-[#0F1115] hover:border-[#323A4A]'
                 }`}
               >
-                {/* Row 1: Title + Duration + Apply Range + Preview + Delete */}
-                <div className="flex items-center justify-between gap-1.5">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                {/* Row 1: Title + Duration + Apply Range + Preview + AI Documentary + Delete */}
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <input
                       type="text"
                       aria-label={`导出视频 ${idx} 名称`}
                       value={seg.title}
                       onChange={(e) => onUpdateSegment(seg.id, { title: e.target.value })}
-                      className="px-2 py-0.5 rounded bg-[#161A22] border border-[#272D39] text-xs font-medium text-[#F1F5F9] w-20 focus:outline-none focus:border-sky-400"
+                      className="px-2 py-0.5 rounded bg-[#161A22] border border-[#272D39] text-xs font-medium text-[#F1F5F9] w-16 focus:outline-none focus:border-sky-400"
                     />
                     <span className="font-mono tabular-nums text-[10px] text-[#7D899D] whitespace-nowrap">
                       {formatTimecode(segDuration)}
@@ -229,11 +386,43 @@ export function ExportSegmentsPanel({
                         e.stopPropagation();
                         onPlayRange(seg.start, seg.end);
                       }}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#181D26] border border-[#2A3140] text-[10px] text-sky-300 hover:bg-[#222936] cursor-pointer"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#181D26] border border-[#2A3140] text-[10px] text-sky-300 hover:bg-[#222936] cursor-pointer whitespace-nowrap"
                     >
                       <Play className="w-2.5 h-2.5" aria-hidden="true" />
                       试看
                     </button>
+                    {onGenerateDocumentarySegment && (
+                      <button
+                        type="button"
+                        disabled={isGeneratingAiVideo || segDuration < 0.2}
+                        aria-label={
+                          generatedDoc
+                            ? `${seg.title} 视频已生成，点击查看`
+                            : `为 ${seg.title} 生成写实纪录片视频`
+                        }
+                        title={
+                          generatedDoc
+                            ? '该区段视频已经生成，点击直接预览与下载（不会重复生成）'
+                            : '与左侧「AI 出纪录片」相同功能：保留原声不变，AI 根据本段语音自动配画生成写实纪录片 MP4'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onGenerateDocumentarySegment(seg.id);
+                        }}
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                          generatedDoc
+                            ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100 ring-1 ring-emerald-400/40 hover:bg-emerald-500/35'
+                            : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                        }`}
+                      >
+                        {generatedDoc ? (
+                          <CheckCircle2 className="w-2.5 h-2.5 text-emerald-300" aria-hidden="true" />
+                        ) : (
+                          <Clapperboard className="w-2.5 h-2.5" aria-hidden="true" />
+                        )}
+                        {generatedDoc ? '已生成 · 查看' : 'AI 出纪录片'}
+                      </button>
+                    )}
                     {exportSegments.length > 1 && (
                       <button
                         type="button"
@@ -286,6 +475,47 @@ export function ExportSegmentsPanel({
                     </div>
                   </div>
                 </div>
+
+                {/* Prominent Documentary Generated Banner */}
+                {generatedDoc && onGenerateDocumentarySegment && (
+                  <div
+                    data-testid={`export-seg-${idx}-generated-banner`}
+                    onClick={(e) => e.stopPropagation()}
+                    className="rounded-md border border-emerald-400/55 bg-emerald-500/15 px-2.5 py-1.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-200">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                        视频已经生成
+                      </span>
+                      <span className="font-mono text-[10px] text-emerald-300/90">
+                        第 {generatedDoc.generationCount} 版 · {formatTimecode(generatedDoc.result.duration)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isGeneratingAiVideo}
+                        onClick={() => onGenerateDocumentarySegment(seg.id)}
+                        className="flex-1 py-0.5 px-2 rounded bg-emerald-500/25 border border-emerald-400/50 text-[10px] font-medium text-emerald-100 hover:bg-emerald-500/35 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                      >
+                        查看/下载
+                      </button>
+                      {onRegenerateDocumentarySegment && (
+                        <button
+                          type="button"
+                          disabled={isGeneratingAiVideo}
+                          aria-label={`重新生成 ${seg.title} 视频`}
+                          onClick={() => onRegenerateDocumentarySegment(seg.id)}
+                          className="flex-1 inline-flex items-center justify-center gap-1 py-0.5 px-2 rounded bg-[#18222C] border border-sky-400/45 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+                          重新生成视频
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Row 3: 封面图 Picker + Preview */}
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#1D222D]">

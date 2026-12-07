@@ -362,10 +362,10 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
     });
   }
 
-  const ratioCandidate = String(obj.aspectRatio || 'original') as ExportAspectRatio;
+  const ratioCandidate = String(obj.aspectRatio || '9:16') as ExportAspectRatio;
   const aspectRatio: ExportAspectRatio = VALID_ASPECT_RATIOS.has(ratioCandidate)
     ? ratioCandidate
-    : 'original';
+    : '9:16';
   const aspectFit: AspectFitMode = obj.aspectFit === 'cover' ? 'cover' : 'contain';
 
   const rawSegments = Array.isArray(obj.exportSegments) ? obj.exportSegments : [];

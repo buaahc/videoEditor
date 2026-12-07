@@ -32,12 +32,21 @@ import {
   MAX_SELECTION_SLOTS,
   removeSelectionSlot,
   resolveSlotPlaybackStart,
+  resolveSlotTargetSegmentId,
   toggleSlotLockById,
   updateEditableSlotById,
   updateSlotById,
   type RangeSelectionSlot,
   type SelectionSlotTab,
 } from './lib/selectionSlots.ts';
+import {
+  findGeneratedDocumentaryForRange,
+  normalizeDocumentaryRange,
+  resolveDocumentaryCoverForRange,
+  upsertGeneratedDocumentaryEntry,
+  type GeneratedDocumentaryEntry,
+} from './lib/documentaryCache.ts';
+import { projectTranscriptForSegment } from './lib/documentaryPlanner.ts';
 import {
   appendSplitSegment,
   applyRangeToSegmentBounds,
@@ -49,6 +58,9 @@ import type {
   AspectFitMode,
   AudioRegion,
   BatchExportItemResult,
+  DocumentaryColorMode,
+  DocumentaryDensity,
+  DocumentaryJobStatusResponse,
   EditMode,
   ExportAspectRatio,
   ExportResult,
@@ -192,6 +204,7 @@ export default function App() {
 
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
   const [previewProcessed, setPreviewProcessed] = useState(true);
 
   const [isLoadingMedia, setIsLoadingMedia] = useState(false);
@@ -213,12 +226,31 @@ export default function App() {
     (ExportResult & { previewUrl?: string }) | null
   >(null);
   const [batchResults, setBatchResults] = useState<BatchExportItemResult[] | null>(null);
+  const [aiJobProgress, setAiJobProgress] = useState<DocumentaryJobStatusResponse | null>(null);
+  const [generatedDocumentaries, setGeneratedDocumentaries] = useState<
+    Record<string, GeneratedDocumentaryEntry>
+  >({});
+  const generatedDocsRef = useRef<Record<string, GeneratedDocumentaryEntry>>({});
+  generatedDocsRef.current = generatedDocumentaries;
+  const [docModalMeta, setDocModalMeta] = useState<{
+    generationCount: number;
+    isCached: boolean;
+  }>({ generationCount: 1, isCached: false });
+  const aiPollTimerRef = useRef<number | null>(null);
+  const lastDocumentaryReqRef = useRef<{
+    title: string;
+    clipStart?: number;
+    clipEnd?: number;
+    preferredSegmentId?: string | null;
+  } | null>(null);
 
   // Main-UI multi-video split & cover configuration (defaults to 1 video: 视频0)
   const [exportSegments, setExportSegments] = useState<SplitSegmentInput[]>([]);
   const [selectedExportSegmentId, setSelectedExportSegmentId] = useState<string | null>(null);
-  const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>('original');
+  const [aspectRatio, setAspectRatio] = useState<ExportAspectRatio>('9:16');
   const [aspectFit, setAspectFit] = useState<AspectFitMode>('contain');
+  const [documentaryColorMode, setDocumentaryColorMode] = useState<DocumentaryColorMode>('bw');
+  const [documentaryDensity, setDocumentaryDensity] = useState<DocumentaryDensity>('economy');
   const [coverBusyId, setCoverBusyId] = useState<string | null>(null);
   const [coverError, setCoverError] = useState<string | null>(null);
 
@@ -300,10 +332,20 @@ export default function App() {
     setIsTranscribing(false);
     setTranscribeProgress(null);
     setTranscribeError(null);
+    if (aiPollTimerRef.current !== null) {
+      window.clearTimeout(aiPollTimerRef.current);
+      aiPollTimerRef.current = null;
+    }
+    lastDocumentaryReqRef.current = null;
+    setAiJobProgress(null);
+    generatedDocsRef.current = {};
+    setGeneratedDocumentaries({});
+    setDocModalMeta({ generationCount: 1, isCached: false });
     setExportError(null);
     setExportResult(null);
     setBatchResults(null);
     setExportSegments([]);
+    setAspectRatio('9:16');
     setCoverBusyId(null);
     setCoverError(null);
   }, []);
@@ -574,6 +616,9 @@ export default function App() {
       void handleLoadDemo();
     }
     return () => {
+      if (aiPollTimerRef.current !== null) {
+        window.clearTimeout(aiPollTimerRef.current);
+      }
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
       }
@@ -618,6 +663,7 @@ export default function App() {
       const { start, end } = clampRegion(rawStart, rawEnd, probe.duration, 0.05);
       rangePlaybackRef.current = { start, end };
       setIsRangePlaying(true);
+      videoEl.playbackRate = playbackRate;
       videoEl.currentTime = start;
       setCurrentTime(start);
       videoEl.play().catch(() => {
@@ -625,8 +671,14 @@ export default function App() {
         setIsRangePlaying(false);
       });
     },
-    [probe],
+    [playbackRate, probe],
   );
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, videoUrl]);
 
   useEffect(() => {
     if (!isPlaying || !isRangePlaying) return;
@@ -1336,6 +1388,276 @@ export default function App() {
     [probe, regions],
   );
 
+  const stopAiPolling = useCallback(() => {
+    if (aiPollTimerRef.current !== null) {
+      window.clearTimeout(aiPollTimerRef.current);
+      aiPollTimerRef.current = null;
+    }
+  }, []);
+
+  const handleStartDocumentaryGeneration = useCallback(
+    async (req: {
+      title: string;
+      clipStart?: number;
+      clipEnd?: number;
+      preferredSegmentId?: string | null;
+      forceRegenerate?: boolean;
+    }) => {
+      if (!probe) return;
+      const rawStart = req.clipStart ?? 0;
+      const rawEnd = req.clipEnd ?? probe.duration;
+      const { start, end } = normalizeDocumentaryRange(rawStart, rawEnd, probe.duration);
+      const resolvedCover = resolveDocumentaryCoverForRange({
+        exportSegments,
+        clipStart: start,
+        clipEnd: end,
+        preferredSegmentId: req.preferredSegmentId,
+      });
+      const activeCoverId = resolvedCover.coverId;
+
+      if (!req.forceRegenerate) {
+        const existing = findGeneratedDocumentaryForRange(generatedDocsRef.current, {
+          clipStart: start,
+          clipEnd: end,
+          mediaDuration: probe.duration,
+          aspectRatio,
+          colorMode: documentaryColorMode,
+          density: documentaryDensity,
+          coverId: activeCoverId,
+          regions,
+        });
+        if (existing) {
+          stopAiPolling();
+          lastDocumentaryReqRef.current = {
+            title: req.title,
+            clipStart: start,
+            clipEnd: end,
+            preferredSegmentId: req.preferredSegmentId,
+          };
+          setIsExporting(false);
+          setExportError(null);
+          setBatchResults(null);
+          setAiJobProgress({
+            jobId: '',
+            status: 'completed',
+            stage: '区段视频已经生成',
+            progressPct: 100,
+            completedScenes: existing.storyboard.length,
+            totalScenes: existing.storyboard.length,
+            duration: existing.result.duration,
+            title: req.title,
+            colorMode: existing.colorMode,
+            density: existing.density,
+            storyboard: existing.storyboard,
+            result: existing.result,
+          });
+          setExportResult(existing.result);
+          setDocModalMeta({
+            generationCount: existing.generationCount,
+            isCached: true,
+          });
+          setIsExportOpen(true);
+          setProjectNotice({
+            kind: 'success',
+            text: `区段视频已经生成（第 ${existing.generationCount} 版），已为您直接打开（如需新版可点击「重新生成视频」）`,
+          });
+          return;
+        }
+      }
+
+      stopAiPolling();
+      lastDocumentaryReqRef.current = {
+        title: req.title,
+        clipStart: start,
+        clipEnd: end,
+        preferredSegmentId: req.preferredSegmentId,
+      };
+      setIsExportOpen(true);
+      setIsExporting(true);
+      setExportError(null);
+      setExportResult(null);
+      setBatchResults(null);
+      const estDur = Math.max(0.2, end - start);
+      const activeColorMode = documentaryColorMode;
+      const activeDensity = documentaryDensity;
+      const projectedTranscript = projectTranscriptForSegment(transcript, start, end, regions);
+      setAiJobProgress({
+        jobId: '',
+        status: 'running',
+        stage: req.forceRegenerate
+          ? '正在重新生成写实纪录片视频并保留原声…'
+          : '正在准备语音轨道与写实纪录片生成任务…',
+        progressPct: 2,
+        completedScenes: 0,
+        totalScenes: 0,
+        duration: estDur,
+        title: req.title,
+        colorMode: activeColorMode,
+        density: activeDensity,
+        storyboard: [],
+      });
+
+      try {
+        const startRes = await fetch('/api/media/generate-documentary/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileId: probe.fileId,
+            title: req.title,
+            regions,
+            clipStart: start,
+            clipEnd: end,
+            aspectRatio,
+            aspectFit,
+            colorMode: activeColorMode,
+            density: activeDensity,
+            coverId: activeCoverId,
+            transcriptSegments: projectedTranscript,
+          }),
+        });
+        const startData = await parseJsonSafe<{ jobId?: string; error?: string }>(
+          startRes,
+          '启动 AI 纪录片生成失败',
+        );
+        if (!startRes.ok || !startData.jobId) {
+          throw new Error(startData.error || '启动 AI 纪录片生成失败');
+        }
+
+        const jobId = startData.jobId;
+        const pollOnce = async () => {
+          try {
+            const statusRes = await fetch(`/api/media/generate-documentary/status/${jobId}`, {
+              cache: 'no-store',
+            });
+            const statusData = await parseJsonSafe<
+              DocumentaryJobStatusResponse & { error?: string }
+            >(statusRes, '查询纪录片生成进度失败');
+            if (!statusRes.ok) {
+              throw new Error(statusData.error || '查询纪录片生成进度失败');
+            }
+
+            setAiJobProgress(statusData);
+            if (statusData.status === 'completed' && statusData.result) {
+              const { entries: nextEntries, entry: savedEntry } = upsertGeneratedDocumentaryEntry(
+                generatedDocsRef.current,
+                {
+                  clipStart: start,
+                  clipEnd: end,
+                  mediaDuration: probe.duration,
+                  aspectRatio,
+                  colorMode: activeColorMode,
+                  density: activeDensity,
+                  coverId: activeCoverId,
+                  regions,
+                  title: req.title,
+                  result: statusData.result,
+                  storyboard: statusData.storyboard || statusData.result.storyboard || [],
+                },
+              );
+              generatedDocsRef.current = nextEntries;
+              setGeneratedDocumentaries(nextEntries);
+              setDocModalMeta({
+                generationCount: savedEntry.generationCount,
+                isCached: false,
+              });
+              setExportResult(statusData.result);
+              setIsExporting(false);
+              setProjectNotice({
+                kind: 'success',
+                text: req.forceRegenerate
+                  ? `第 ${savedEntry.generationCount} 版视频已重新生成，并已同步至选段与导出分段`
+                  : `视频已经生成（第 ${savedEntry.generationCount} 版），并已同步至选段与导出分段`,
+              });
+              return;
+            }
+            if (statusData.status === 'failed') {
+              throw new Error(statusData.error || 'AI 纪录片生成失败');
+            }
+            if (statusData.status === 'cancelled') {
+              setIsExporting(false);
+              setAiJobProgress(null);
+              return;
+            }
+
+            aiPollTimerRef.current = window.setTimeout(() => {
+              void pollOnce();
+            }, 1100);
+          } catch (pollErr) {
+            setExportError(pollErr instanceof Error ? pollErr.message : '生成进度查询异常');
+            setIsExporting(false);
+          }
+        };
+
+        aiPollTimerRef.current = window.setTimeout(() => {
+          void pollOnce();
+        }, 700);
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : '生成写实纪录片视频失败');
+        setIsExporting(false);
+      }
+    },
+    [
+      aspectFit,
+      aspectRatio,
+      documentaryColorMode,
+      documentaryDensity,
+      exportSegments,
+      probe,
+      regions,
+      stopAiPolling,
+      transcript,
+    ],
+  );
+
+  const handleGenerateDocumentaryForSlot = useCallback(
+    (slotId: string, forceRegenerate = false) => {
+      if (!probe) return;
+      const slotIdx = exportSlots.findIndex((s) => s.id === slotId);
+      const slot = slotIdx >= 0 ? exportSlots[slotIdx] : undefined;
+      if (!slot || !isSlotRangeValid(slot)) return;
+      const { start, end } = normalizeDocumentaryRange(slot.start!, slot.end!, probe.duration);
+      const targetSegId = resolveSlotTargetSegmentId(slot, slotIdx, exportSegments);
+      void handleStartDocumentaryGeneration({
+        title: slot.name.trim() || '纪录片选段',
+        clipStart: start,
+        clipEnd: end,
+        preferredSegmentId: targetSegId,
+        forceRegenerate,
+      });
+    },
+    [exportSegments, exportSlots, handleStartDocumentaryGeneration, probe],
+  );
+
+  const handleGenerateDocumentaryForSegment = useCallback(
+    (segmentId: string, forceRegenerate = false) => {
+      if (!probe) return;
+      const seg = exportSegments.find((s) => s.id === segmentId);
+      if (!seg) return;
+      const { start, end } = normalizeDocumentaryRange(seg.start, seg.end, probe.duration);
+      void handleStartDocumentaryGeneration({
+        title: seg.title.trim() || '纪录片选段',
+        clipStart: start,
+        clipEnd: end,
+        preferredSegmentId: seg.id,
+        forceRegenerate,
+      });
+    },
+    [exportSegments, handleStartDocumentaryGeneration, probe],
+  );
+
+  const handleCancelDocumentaryGeneration = useCallback(() => {
+    stopAiPolling();
+    const activeJobId = aiJobProgress?.jobId;
+    if (activeJobId) {
+      fetch(`/api/media/generate-documentary/cancel/${activeJobId}`, {
+        method: 'POST',
+      }).catch(() => {});
+    }
+    setIsExporting(false);
+    setAiJobProgress(null);
+    setIsExportOpen(false);
+  }, [aiJobProgress?.jobId, stopAiPolling]);
+
   const resolvedTargetExportSegmentId = useMemo(() => {
     if (
       selectedExportSegmentId &&
@@ -1385,6 +1707,9 @@ export default function App() {
         probe.fps,
       );
       handleUpdateExportSegment(segmentId, { start, end });
+      setExportSlots((prev) =>
+        updateSlotById(prev, slotId, { targetExportSegmentId: segmentId }),
+      );
       setSelectedExportSegmentId(segmentId);
       setActiveExportSlotId(slotId);
     },
@@ -1741,6 +2066,9 @@ export default function App() {
 
   const handleDirectExport = useCallback(() => {
     if (!probe) return;
+    stopAiPolling();
+    lastDocumentaryReqRef.current = null;
+    setAiJobProgress(null);
     setExportError(null);
     setExportResult(null);
     setBatchResults(null);
@@ -1908,6 +2236,7 @@ export default function App() {
               duration={probe.duration}
               fps={probe.fps}
               isPlaying={isPlaying}
+              playbackRate={playbackRate}
               isRangePlaying={isRangePlaying}
               playingSlotId={playingSlotId}
               previewProcessed={previewProcessed}
@@ -1919,6 +2248,7 @@ export default function App() {
               activeSlotId={activeSlot?.id ?? currentActiveSlotId}
               exportSegments={exportSegments}
               onTogglePlay={togglePlay}
+              onChangePlaybackRate={setPlaybackRate}
               onSeekTo={seekTo}
               onStepTime={stepTime}
               onTogglePreviewMode={setPreviewProcessed}
@@ -1936,14 +2266,24 @@ export default function App() {
               onReplaySlotRange={handleReplaySlotRange}
               onSelectSlotTargetExportSegment={handleSelectSlotTargetExportSegment}
               onApplySlotToExportSegment={handleApplySlotToExportSegment}
+              onGenerateDocumentarySlot={(slotId) => handleGenerateDocumentaryForSlot(slotId, false)}
+              onRegenerateDocumentarySlot={(slotId) => handleGenerateDocumentaryForSlot(slotId, true)}
+              aspectRatio={aspectRatio}
+              documentaryColorMode={documentaryColorMode}
+              documentaryDensity={documentaryDensity}
+              generatedDocumentaries={generatedDocumentaries}
+              isGeneratingAiVideo={isExporting}
               onMarkSlotRange={handleMarkSlotRange}
               onLoadedMetadata={() => {
-                if (videoRef.current && videoRef.current.duration > 0) {
-                  setProbe((prev) =>
-                    prev && !prev.duration
-                      ? { ...prev, duration: videoRef.current!.duration }
-                      : prev,
-                  );
+                if (videoRef.current) {
+                  videoRef.current.playbackRate = playbackRate;
+                  if (videoRef.current.duration > 0) {
+                    setProbe((prev) =>
+                      prev && !prev.duration
+                        ? { ...prev, duration: videoRef.current!.duration }
+                        : prev,
+                    );
+                  }
                 }
               }}
               onTimeUpdate={() => {
@@ -1982,6 +2322,19 @@ export default function App() {
                   onUpdateSegment={handleUpdateExportSegment}
                   onDeleteSegment={handleDeleteExportSegment}
                   onPlayRange={playRange}
+                  onGenerateDocumentarySegment={(segId) =>
+                    handleGenerateDocumentaryForSegment(segId, false)
+                  }
+                  onRegenerateDocumentarySegment={(segId) =>
+                    handleGenerateDocumentaryForSegment(segId, true)
+                  }
+                  documentaryColorMode={documentaryColorMode}
+                  onChangeDocumentaryColorMode={setDocumentaryColorMode}
+                  documentaryDensity={documentaryDensity}
+                  onChangeDocumentaryDensity={setDocumentaryDensity}
+                  regions={regions}
+                  generatedDocumentaries={generatedDocumentaries}
+                  isGeneratingAiVideo={isExporting}
                   onUploadCoverFile={(segId, file) => void handleUploadSegmentCover(segId, file)}
                   onCaptureCoverFrame={(segId, ts) => void handleCaptureSegmentCover(segId, ts)}
                 />
@@ -2021,12 +2374,34 @@ export default function App() {
           exportSegments={exportSegments}
           aspectRatio={aspectRatio}
           aspectFit={aspectFit}
+          documentaryColorMode={documentaryColorMode}
           isExporting={isExporting}
+          aiProgress={aiJobProgress}
+          docGenerationCount={docModalMeta.generationCount}
+          isCachedDocumentaryResult={docModalMeta.isCached}
           exportError={exportError}
           exportResult={exportResult}
           batchResults={batchResults}
           onClose={() => setIsExportOpen(false)}
-          onRetryExport={handleDirectExport}
+          onCancelAiExport={handleCancelDocumentaryGeneration}
+          onRegenerateDocumentary={() => {
+            if (lastDocumentaryReqRef.current) {
+              void handleStartDocumentaryGeneration({
+                ...lastDocumentaryReqRef.current,
+                forceRegenerate: true,
+              });
+            }
+          }}
+          onRetryExport={() => {
+            if (lastDocumentaryReqRef.current) {
+              void handleStartDocumentaryGeneration({
+                ...lastDocumentaryReqRef.current,
+                forceRegenerate: true,
+              });
+            } else {
+              handleDirectExport();
+            }
+          }}
         />
       )}
 

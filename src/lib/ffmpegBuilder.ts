@@ -525,3 +525,135 @@ export function buildFfmpegArgs(options: BuildFfmpegOptions): BuiltFfmpegPlan {
     outputDuration,
   };
 }
+
+export interface BuildSegmentAudioOptions {
+  inputPath: string;
+  outputAudioPath: string;
+  duration: number;
+  hasAudio: boolean;
+  regions: AudioRegion[];
+  clipStart?: number;
+  clipEnd?: number;
+}
+
+export function buildSegmentProcessedAudioArgs(options: BuildSegmentAudioOptions): {
+  args: string[];
+  outputDuration: number;
+} {
+  const {
+    inputPath,
+    outputAudioPath,
+    duration,
+    hasAudio,
+    regions,
+    clipStart,
+    clipEnd,
+  } = options;
+
+  if (!hasAudio) {
+    throw new Error('该音视频文件不包含有效的音轨，无法基于语音生成纪录片画面');
+  }
+
+  const isSubclip = clipStart !== undefined && clipEnd !== undefined;
+  let effectiveDuration = roundTime(duration);
+  let activeRegions: AudioRegion[];
+
+  const inputArgs: string[] = ['-y'];
+  if (isSubclip) {
+    const safeStart = Math.max(0, roundTime(clipStart));
+    const safeEnd = Math.min(roundTime(duration), roundTime(clipEnd));
+    if (safeEnd - safeStart < 0.05) {
+      throw new Error('选段时长不能小于 0.05 秒');
+    }
+    effectiveDuration = roundTime(safeEnd - safeStart);
+    activeRegions = projectRegionsToSubrange(regions, safeStart, safeEnd);
+    inputArgs.push('-ss', formatNum(safeStart), '-t', formatNum(effectiveDuration), '-i', inputPath);
+  } else {
+    activeRegions = regions.filter((r) => r.mode !== 'bypass');
+    inputArgs.push('-i', inputPath);
+  }
+
+  const cutRegions = activeRegions.filter((r) => r.mode === 'cut');
+  const audioRegions = activeRegions.filter((r) => r.mode !== 'cut');
+
+  if (cutRegions.length === 0) {
+    if (audioRegions.length === 0) {
+      return {
+        args: [...inputArgs, '-vn', '-c:a', 'aac', '-b:a', '192k', outputAudioPath],
+        outputDuration: effectiveDuration,
+      };
+    }
+
+    const audioChain = buildAudioFilterChain('[0:a]', '[aout]', effectiveDuration, audioRegions);
+    return {
+      args: [
+        ...inputArgs,
+        '-vn',
+        '-filter_complex',
+        audioChain,
+        '-map',
+        '[aout]',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        outputAudioPath,
+      ],
+      outputDuration: effectiveDuration,
+    };
+  }
+
+  const keptSegments = computeKeptSegments(effectiveDuration, cutRegions);
+  if (keptSegments.length === 0) {
+    throw new Error('该选段已被全部剪除，请至少保留一部分有效语音内容');
+  }
+
+  const outputDuration = roundTime(
+    keptSegments.reduce((sum, seg) => sum + (seg.end - seg.start), 0),
+  );
+  const filterParts: string[] = [];
+
+  let audioSourceLabels: string[] = keptSegments.map(() => '[0:a]');
+  if (audioRegions.length > 0) {
+    filterParts.push(
+      buildAudioFilterChain('[0:a]', '[a_filtered]', effectiveDuration, audioRegions),
+    );
+    if (keptSegments.length > 1) {
+      const splitLabels = keptSegments.map((_, idx) => `[af${idx}]`);
+      filterParts.push(`[a_filtered]asplit=${keptSegments.length}${splitLabels.join('')}`);
+      audioSourceLabels = splitLabels;
+    } else {
+      audioSourceLabels = ['[a_filtered]'];
+    }
+  }
+
+  const concatInputs: string[] = [];
+  keptSegments.forEach((seg, idx) => {
+    const s = formatNum(seg.start);
+    const e = formatNum(seg.end);
+    filterParts.push(
+      `${audioSourceLabels[idx]}atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a${idx}]`,
+    );
+    concatInputs.push(`[a${idx}]`);
+  });
+
+  filterParts.push(`${concatInputs.join('')}concat=n=${keptSegments.length}:v=0:a=1[aout]`);
+
+  return {
+    args: [
+      ...inputArgs,
+      '-vn',
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      '[aout]',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      outputAudioPath,
+    ],
+    outputDuration,
+  };
+}
+

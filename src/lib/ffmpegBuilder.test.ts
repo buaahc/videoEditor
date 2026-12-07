@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFfmpegArgs } from './ffmpegBuilder.ts';
+import { buildFfmpegArgs, buildSegmentProcessedAudioArgs } from './ffmpegBuilder.ts';
 import type { AudioRegion } from './types.ts';
 
 test('buildFfmpegArgs performs pure stream copy when no edits exist', () => {
@@ -238,3 +238,28 @@ test('buildFfmpegArgs supports audio-only MP3 subclip split with cover image as 
     /\[1:v\]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920/,
   );
 });
+
+test('buildSegmentProcessedAudioArgs extracts subclip audio while preserving muffle and cut regions', () => {
+  const plan = buildSegmentProcessedAudioArgs({
+    inputPath: '/tmp/history.mp3',
+    outputAudioPath: '/tmp/seg_audio.m4a',
+    duration: 600,
+    hasAudio: true,
+    clipStart: 60,
+    clipEnd: 420,
+    regions: [
+      { id: 'm1', start: 70, end: 75, mode: 'muffle', label: '模糊', intensity: 0.85, fadeMs: 25 },
+      { id: 'c1', start: 100, end: 120, mode: 'cut', label: '剪除', intensity: 0.85, fadeMs: 25 },
+    ],
+  });
+
+  assert.equal(plan.outputDuration, 340);
+  assert.ok(plan.args.includes('-vn'));
+  assert.ok(plan.args.includes('aac'));
+  const fcIdx = plan.args.indexOf('-filter_complex');
+  assert.notEqual(fcIdx, -1);
+  assert.match(plan.args[fcIdx + 1], /between\(t,10\.000,15\.000\)/);
+  assert.match(plan.args[fcIdx + 1], /atrim=start=0\.000:end=40\.000/);
+  assert.match(plan.args[fcIdx + 1], /atrim=start=60\.000:end=360\.000/);
+});
+

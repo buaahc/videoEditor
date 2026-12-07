@@ -4,6 +4,10 @@ export type ExportAspectRatio = 'original' | '9:16' | '16:9' | '3:4' | '4:3' | '
 
 export type AspectFitMode = 'contain' | 'cover';
 
+export type DocumentaryColorMode = 'bw' | 'color';
+
+export type DocumentaryDensity = 'economy' | 'balanced' | 'detailed';
+
 export interface AudioRegion {
   id: string;
   start: number;
@@ -44,6 +48,24 @@ export interface VideoProbeInfo {
   localPath?: string;
 }
 
+export type DocumentaryMotionType =
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'pan_right'
+  | 'pan_left'
+  | 'drift_up';
+
+export interface DocumentarySceneItem {
+  id: string;
+  index: number;
+  start: number;
+  end: number;
+  narrationSummary: string;
+  visualPrompt: string;
+  motion: DocumentaryMotionType;
+  imageGenerated?: boolean;
+}
+
 export interface ExportResult {
   downloadUrl: string;
   fileName: string;
@@ -53,6 +75,8 @@ export interface ExportResult {
   summary: string;
   mimeType?: string;
   isAudioOnly?: boolean;
+  coverPreviewUrl?: string;
+  storyboard?: DocumentarySceneItem[];
 }
 
 export interface SplitSegmentInput {
@@ -73,3 +97,20 @@ export interface BatchExportItemResult extends ExportResult {
   previewUrl?: string;
   coverPreviewUrl?: string;
 }
+
+export interface DocumentaryJobStatusResponse {
+  jobId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: string;
+  progressPct: number;
+  completedScenes: number;
+  totalScenes: number;
+  duration: number;
+  title: string;
+  colorMode?: DocumentaryColorMode;
+  density?: DocumentaryDensity;
+  storyboard: DocumentarySceneItem[];
+  result?: ExportResult & { previewUrl?: string };
+  error?: string;
+}
+

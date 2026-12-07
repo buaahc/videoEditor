@@ -13,10 +13,22 @@ import {
   parseTranscriptJsonResponse,
   TRANSCRIBE_CHUNK_SECONDS,
 } from './src/lib/transcriptParser.ts';
+import {
+  cancelDocumentaryJob,
+  getDocumentaryJobStatus,
+  startDocumentaryJob,
+} from './serverDocumentary.ts';
+import {
+  DEFAULT_MEDIA_CHUNK_BYTES,
+  parseCappedByteRange,
+  resolveQueryChunkSlice,
+} from './src/lib/mediaRange.ts';
 import type {
   AspectFitMode,
   AudioRegion,
   BatchExportItemResult,
+  DocumentaryColorMode,
+  DocumentaryDensity,
   ExportAspectRatio,
   SplitSegmentInput,
   TranscriptSegment,
@@ -1203,26 +1215,255 @@ async function startServer() {
     }
   });
 
+  app.post('/api/media/generate-documentary/start', async (req, res) => {
+    const {
+      fileId,
+      title,
+      regions,
+      clipStart,
+      clipEnd,
+      aspectRatio,
+      aspectFit,
+      colorMode,
+      density,
+      coverId,
+      transcriptSegments,
+    } = (req.body || {}) as {
+      fileId?: string;
+      title?: string;
+      regions?: AudioRegion[];
+      clipStart?: number;
+      clipEnd?: number;
+      aspectRatio?: ExportAspectRatio;
+      aspectFit?: AspectFitMode;
+      colorMode?: DocumentaryColorMode;
+      density?: DocumentaryDensity;
+      coverId?: string;
+      transcriptSegments?: TranscriptSegment[];
+    };
+
+    if (!fileId) {
+      res.status(400).json({ error: '缺少 fileId 参数' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(400).json({
+        error: '未检测到有效的 GEMINI_API_KEY，请在上方或环境变量中完成计费 API Key 配置后重试。',
+      });
+      return;
+    }
+
+    try {
+      if (fileId === DEMO_FILE_ID) {
+        await ensureDemoRegistered();
+      }
+      const media = mediaRegistry.get(fileId);
+      if (!media || !fs.existsSync(media.path)) {
+        res.status(404).json({ error: '找不到原始音视频文件，请重新拖入文件后再试' });
+        return;
+      }
+      if (!media.probe.hasAudio) {
+        res.status(400).json({ error: '该文件不包含有效音轨，无法根据语音内容生成纪录片画面' });
+        return;
+      }
+
+      const validRegions = Array.isArray(regions) ? regions : [];
+      const hasBounds = clipStart !== undefined && clipEnd !== undefined;
+      if (hasBounds) {
+        const span = Number(clipEnd) - Number(clipStart);
+        if (!Number.isFinite(span) || span < 0.2) {
+          res.status(400).json({ error: '选段时长过短（至少需 0.2 秒）' });
+          return;
+        }
+      }
+
+      const resolvedColorMode: DocumentaryColorMode =
+        colorMode === 'color' ? 'color' : 'bw';
+      const resolvedDensity: DocumentaryDensity =
+        density === 'balanced' || density === 'detailed' ? density : 'economy';
+      const coverRecord = coverId ? coverRegistry.get(coverId) : undefined;
+      const coverImagePath =
+        coverRecord && fs.existsSync(coverRecord.path) ? coverRecord.path : undefined;
+      const coverPreviewUrl = coverImagePath && coverId ? `/api/media/cover/${coverId}` : undefined;
+      const validTranscript = Array.isArray(transcriptSegments)
+        ? transcriptSegments.filter(
+            (s): s is TranscriptSegment =>
+              Boolean(s) &&
+              typeof s.text === 'string' &&
+              s.text.trim().length > 0 &&
+              Number.isFinite(Number(s.start)) &&
+              Number.isFinite(Number(s.end)),
+          )
+        : [];
+
+      const { jobId } = startDocumentaryJob({
+        ai,
+        media,
+        fileId,
+        title,
+        regions: validRegions,
+        clipStart: hasBounds ? Number(clipStart) : undefined,
+        clipEnd: hasBounds ? Number(clipEnd) : undefined,
+        aspectRatio: aspectRatio || '9:16',
+        aspectFit: aspectFit || 'contain',
+        colorMode: resolvedColorMode,
+        density: resolvedDensity,
+        coverImagePath,
+        coverPreviewUrl,
+        transcriptSegments: validTranscript,
+        uploadDir: UPLOAD_DIR,
+        exportDir: EXPORT_DIR,
+        exportRegistry,
+      });
+
+      res.json({ jobId });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '启动 AI 纪录片生成失败';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/media/generate-documentary/status/:jobId', (req, res) => {
+    const status = getDocumentaryJobStatus(req.params.jobId);
+    if (!status) {
+      res.status(404).json({ error: '生成任务不存在或已清理' });
+      return;
+    }
+    res.json(status);
+  });
+
+  app.post('/api/media/generate-documentary/cancel/:jobId', (req, res) => {
+    const ok = cancelDocumentaryJob(req.params.jobId);
+    res.json({ ok });
+  });
+
+  const resolveExportedMedia = (exportId: string): ExportedMedia | null => {
+    const existing = exportRegistry.get(exportId);
+    if (existing && fs.existsSync(existing.path)) {
+      return existing;
+    }
+    if (!SAFE_FILE_ID_RE.test(exportId)) {
+      return null;
+    }
+    const fallbackMp4 = path.join(EXPORT_DIR, `${exportId}.mp4`);
+    if (fs.existsSync(fallbackMp4) && fs.statSync(fallbackMp4).isFile()) {
+      return {
+        path: fallbackMp4,
+        fileName: `${exportId}.mp4`,
+        mimeType: 'video/mp4',
+      };
+    }
+    return null;
+  };
+
   app.get('/api/media/export-preview/:exportId', (req, res) => {
-    const item = exportRegistry.get(req.params.exportId);
-    if (!item || !fs.existsSync(item.path)) {
+    const item = resolveExportedMedia(req.params.exportId);
+    if (!item) {
       res.status(404).json({ error: '导出文件不存在或已清理' });
       return;
     }
-    res.setHeader('Content-Type', item.mimeType || 'video/mp4');
+
+    const absPath = path.resolve(item.path);
+    const stats = fs.statSync(absPath);
+    const totalSize = stats.size;
+    const mimeType = item.mimeType || 'video/mp4';
+
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(path.resolve(item.path));
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', String(totalSize));
+      res.status(200).end();
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const slice = parseCappedByteRange(rangeHeader, totalSize, DEFAULT_MEDIA_CHUNK_BYTES);
+      if (!slice) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${slice.start}-${slice.end}/${slice.totalSize}`);
+      res.setHeader('Content-Length', String(slice.length));
+      fs.createReadStream(absPath, { start: slice.start, end: slice.end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(absPath).pipe(res);
+  });
+
+  app.get('/api/media/export-chunk/:exportId', (req, res) => {
+    const item = resolveExportedMedia(req.params.exportId);
+    if (!item) {
+      res.status(404).json({ error: '导出文件不存在或已清理' });
+      return;
+    }
+
+    const absPath = path.resolve(item.path);
+    const totalSize = fs.statSync(absPath).size;
+    const slice = resolveQueryChunkSlice(
+      req.query.start,
+      req.query.length,
+      totalSize,
+      DEFAULT_MEDIA_CHUNK_BYTES,
+    );
+    if (!slice) {
+      res.status(416).json({ error: '请求的分片偏移超出文件范围' });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(slice.length));
+    res.setHeader('X-Total-Size', String(slice.totalSize));
+    res.setHeader('Cache-Control', 'no-store');
+    fs.createReadStream(absPath, { start: slice.start, end: slice.end }).pipe(res);
   });
 
   app.get('/api/media/download/:exportId', (req, res) => {
-    const item = exportRegistry.get(req.params.exportId);
-    if (!item || !fs.existsSync(item.path)) {
+    const item = resolveExportedMedia(req.params.exportId);
+    if (!item) {
       res.status(404).json({ error: '导出文件不存在或已清理' });
       return;
     }
+
+    const absPath = path.resolve(item.path);
+    const totalSize = fs.statSync(absPath).size;
+    const asciiFallback = item.fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '') || 'export.mp4';
+    const encodedName = encodeURIComponent(item.fileName);
+
     res.setHeader('Content-Type', item.mimeType || 'video/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
-    res.download(path.resolve(item.path), item.fileName);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`,
+    );
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const slice = parseCappedByteRange(rangeHeader, totalSize, DEFAULT_MEDIA_CHUNK_BYTES);
+      if (!slice) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${slice.start}-${slice.end}/${slice.totalSize}`);
+      res.setHeader('Content-Length', String(slice.length));
+      fs.createReadStream(absPath, { start: slice.start, end: slice.end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(absPath).pipe(res);
   });
 
   // Ensure unmatched /api/* routes and Express errors always return JSON (never HTML)
