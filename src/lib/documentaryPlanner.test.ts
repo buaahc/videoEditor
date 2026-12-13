@@ -1,12 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  allocateCoverIntroToMotionShots,
   buildCoverIntroClipFfmpegArgs,
+  buildDiffusionDocumentaryImagePrompt,
+  buildDiffusionFallbackDocumentaryPrompt,
   buildDocumentaryImagePrompt,
   buildDocumentaryMuxArgs,
+  buildDocumentaryStoryboardPacingInstruction,
+  buildFallbackDocumentaryPrompt,
+  buildFallbackStoryboardWindow,
+  buildHumanPreservingRetryPrompt,
   buildSceneClipFfmpegArgs,
+  classifySceneNeedsGeminiPortrait,
   computeTargetSceneCount,
   DOCUMENTARY_COMPLIANCE_RULES_ZH,
+  DOCUMENTARY_COVER_INTRO_SECONDS,
   expandStoryboardToMotionShots,
   finalizeDocumentaryStoryboard,
   parseStoryboardChunkResponse,
@@ -15,6 +24,7 @@ import {
   resolveDocumentaryDimensions,
   resolveEffectiveDocumentaryColorMode,
   sanitizeDocumentaryVisualPrompt,
+  summarizeHybridRouting,
 } from './documentaryPlanner.ts';
 
 test('resolveDocumentaryDimensions defaults to 9:16 and maps all supported aspect ratios to valid dimensions', () => {
@@ -183,6 +193,101 @@ test('buildDocumentaryImagePrompt and sanitizeDocumentaryVisualPrompt keep Eight
   assert.match(cleanedEighth, /solemn dignified/i);
 });
 
+test('buildDiffusionDocumentaryImagePrompt strips compliance distortion tokens and adds positive portrait cues for human subjects', () => {
+  const portraitPrompt = buildDiffusionDocumentaryImagePrompt(
+    '选段1 Medium documentary shot of two Chinese soldiers discussing maps beside a timber table',
+    'bw',
+  );
+  assert.doesNotMatch(portraitPrompt, /STRICTLY FORBIDDEN|uglification|caricature|grotesque|deformation/i);
+  assert.doesNotMatch(portraitPrompt, /Mao Zedong|Xi Jinping/);
+  assert.doesNotMatch(portraitPrompt, /[\u4e00-\u9fff]/);
+  assert.match(portraitPrompt, /natural facial anatomy/);
+  assert.match(portraitPrompt, /black-and-white archival documentary photography/);
+
+  const landscapePrompt = buildDiffusionDocumentaryImagePrompt(
+    'Wide misty mountain valley at dawn with stone bridge',
+    'color',
+  );
+  assert.doesNotMatch(landscapePrompt, /natural facial anatomy/);
+  assert.match(landscapePrompt, /historical documentary color photography/);
+
+  const fallback = buildDiffusionFallbackDocumentaryPrompt(1, 'bw');
+  assert.doesNotMatch(fallback, /STRICTLY FORBIDDEN|[\u4e00-\u9fff]/);
+  assert.match(fallback, /black-and-white archival documentary photography/);
+});
+
+test('classifySceneNeedsGeminiPortrait routes human scenes to Gemini and pure B-roll to local FLUX safely', () => {
+  assert.equal(
+    classifySceneNeedsGeminiPortrait({
+      visualPrompt: 'Wide mountain ridge shrouded in morning mist',
+      hasHuman: true,
+    }),
+    true,
+  );
+  // Safety override: even if model sets hasHuman:false, prompt mentioning soldiers/hands/crowds stays on Gemini
+  assert.equal(
+    classifySceneNeedsGeminiPortrait({
+      visualPrompt: 'Medium documentary shot of two Chinese officers studying railway maps',
+      hasHuman: false,
+    }),
+    true,
+  );
+  assert.equal(
+    classifySceneNeedsGeminiPortrait({
+      visualPrompt: 'Close-up of a hand writing with a fountain pen on aged paper',
+      hasHuman: false,
+    }),
+    true,
+  );
+  // Pure landscape / building / object goes to free local FLUX
+  assert.equal(
+    classifySceneNeedsGeminiPortrait({
+      visualPrompt: 'Historic stone railway bridge spanning a misty river valley at dawn',
+      hasHuman: false,
+    }),
+    false,
+  );
+  assert.equal(
+    classifySceneNeedsGeminiPortrait({
+      visualPrompt: 'Quiet empty brick courtyard with wooden eaves and afternoon shadows',
+    }),
+    false,
+  );
+
+  const parsedJson = parseStoryboardChunkResponse(
+    JSON.stringify({
+      scenes: [
+        {
+          start: 0,
+          end: 30,
+          narrationSummary: '人物讲话',
+          visualPrompt: 'Documentary portrait of an elderly scholar in a study',
+          hasHuman: true,
+        },
+        {
+          start: 30,
+          end: 60,
+          narrationSummary: '古城空镜',
+          visualPrompt: 'Quiet ancient city wall and stone gate under overcast sky',
+          hasHuman: false,
+        },
+      ],
+    }),
+    0,
+    60,
+    2,
+    '历史纪实',
+  );
+  assert.equal(parsedJson[0].hasHuman, true);
+  assert.equal(parsedJson[1].hasHuman, false);
+
+  const counts = summarizeHybridRouting([
+    { ...parsedJson[0], routeProvider: 'gemini' },
+    { ...parsedJson[1], routeProvider: 'local_sd' },
+  ]);
+  assert.deepEqual(counts, { geminiCount: 1, localCount: 1 });
+});
+
 test('buildSceneClipFfmpegArgs enforces grayscale hue=s=0 in monochrome mode and natural color otherwise', () => {
   const bwArgs = buildSceneClipFfmpegArgs({
     imagePath: '/tmp/scene_0.png',
@@ -232,8 +337,9 @@ test('buildSceneClipFfmpegArgs enforces grayscale hue=s=0 in monochrome mode and
     height: 1280,
     aspectFit: 'cover',
   });
+  assert.ok(DOCUMENTARY_COVER_INTRO_SECONDS >= 2);
   assert.ok(coverIntroArgs.includes('/tmp/cover.jpg'));
-  assert.ok(coverIntroArgs.includes('0.125'));
+  assert.ok(coverIntroArgs.includes('2.000'));
   assert.ok(coverIntroArgs.includes('-an'));
   const coverVf = coverIntroArgs[coverIntroArgs.indexOf('-vf') + 1];
   assert.match(coverVf, /crop=720:1280/);
@@ -249,3 +355,94 @@ test('buildSceneClipFfmpegArgs enforces grayscale hue=s=0 in monochrome mode and
   assert.ok(coverMuxArgs.includes('-c:v:1'));
   assert.ok(!coverMuxArgs.includes('-shortest'));
 });
+
+test('allocateCoverIntroToMotionShots guarantees at least 2s cover intro and preserves total duration across short or multi-shot sequences', () => {
+  // 1. Standard long sequence: deducts 2s from shot 0 cleanly
+  const standard = allocateCoverIntroToMotionShots(
+    [
+      { shotIndex: 0, sceneIndex: 0, start: 0, end: 10, duration: 10, motion: 'zoom_in', isFirstShot: true, isDetailCut: false },
+      { shotIndex: 1, sceneIndex: 1, start: 10, end: 22, duration: 12, motion: 'pan_right', isFirstShot: false, isDetailCut: false },
+    ],
+    true,
+  );
+  assert.equal(standard.coverIntroDur, 2);
+  assert.equal(standard.shots.length, 2);
+  assert.equal(standard.shots[0].duration, 8);
+  assert.equal(standard.shots[1].duration, 12);
+  assert.equal(standard.coverIntroDur + standard.shots.reduce((s, x) => s + x.duration, 0), 22);
+
+  // 2. Short first shot (< 2s): consumes shot 0 and deducts remainder from shot 1 without leaving slivers
+  const cascade = allocateCoverIntroToMotionShots(
+    [
+      { shotIndex: 0, sceneIndex: 0, start: 0, end: 1.5, duration: 1.5, motion: 'zoom_in', isFirstShot: true, isDetailCut: false },
+      { shotIndex: 1, sceneIndex: 1, start: 1.5, end: 6, duration: 4.5, motion: 'pan_left', isFirstShot: false, isDetailCut: false },
+    ],
+    true,
+  );
+  assert.equal(cascade.coverIntroDur, 2);
+  assert.equal(cascade.shots.length, 1);
+  assert.equal(cascade.shots[0].sceneIndex, 1);
+  assert.equal(cascade.shots[0].isFirstShot, true);
+  assert.equal(cascade.shots[0].duration, 4);
+  assert.equal(cascade.coverIntroDur + cascade.shots.reduce((s, x) => s + x.duration, 0), 6);
+
+  // 3. First shot slightly above 2s (2.1s): avoids <0.2s sliver by extending cover to 2.1s (>=2s)
+  const sliverAvoid = allocateCoverIntroToMotionShots(
+    [
+      { shotIndex: 0, sceneIndex: 0, start: 0, end: 2.1, duration: 2.1, motion: 'zoom_in', isFirstShot: true, isDetailCut: false },
+      { shotIndex: 1, sceneIndex: 1, start: 2.1, end: 10, duration: 7.9, motion: 'pan_left', isFirstShot: false, isDetailCut: false },
+    ],
+    true,
+  );
+  assert.ok(sliverAvoid.coverIntroDur >= 2);
+  assert.equal(sliverAvoid.coverIntroDur, 2.1);
+  assert.equal(sliverAvoid.shots.length, 1);
+  assert.equal(sliverAvoid.shots[0].duration, 7.9);
+
+  // 4. Ultra-short clip (<2s): holds cover for full 2.0s minimum with no shots needed
+  const ultraShort = allocateCoverIntroToMotionShots(
+    [{ shotIndex: 0, sceneIndex: 0, start: 0, end: 1.4, duration: 1.4, motion: 'zoom_in', isFirstShot: true, isDetailCut: false }],
+    true,
+  );
+  assert.ok(ultraShort.coverIntroDur >= 2);
+  assert.equal(ultraShort.shots.length, 0);
+
+  // 5. No cover: untouched
+  const noCover = allocateCoverIntroToMotionShots(
+    [{ shotIndex: 0, sceneIndex: 0, start: 0, end: 5, duration: 5, motion: 'zoom_in', isFirstShot: true, isDetailCut: false }],
+    false,
+  );
+  assert.equal(noCover.coverIntroDur, 0);
+  assert.equal(noCover.shots.length, 1);
+  assert.equal(noCover.shots[0].duration, 5);
+});
+
+test('documentary storyboard pacing, fallback shots, and retry prompts prioritize human subjects where people belong', () => {
+  const geminiPacing = buildDocumentaryStoryboardPacingInstruction('gemini');
+  assert.match(geminiPacing, /80%～100%/);
+  assert.match(geminiPacing, /严禁将涉及人的段落偷换成/);
+  assert.doesNotMatch(geminiPacing, /40%～55%/);
+
+  const hybridPacing = buildDocumentaryStoryboardPacingInstruction('hybrid_gemini_local');
+  assert.match(hybridPacing, /70%～85%/);
+
+  const fbWindow = buildFallbackStoryboardWindow(0, 120, 4, '人物纪实', 'bw');
+  const humanCount = fbWindow.filter((s) => s.hasHuman === true).length;
+  assert.ok(humanCount >= 3, `expected >= 3 human fallback scenes, got ${humanCount}`);
+
+  const humanFallback = buildFallbackDocumentaryPrompt('历史回顾', 0, 'bw', true);
+  assert.equal(classifySceneNeedsGeminiPortrait({ visualPrompt: humanFallback }), true);
+
+  const sceneryFallback = buildFallbackDocumentaryPrompt('山河地形', 0, 'bw', false);
+  assert.match(sceneryFallback, /mountain/i);
+
+  const safeRetry = buildHumanPreservingRetryPrompt(
+    'Two officers studying maps beside Mao Zedong in 1940 courtyard',
+    'bw',
+  );
+  assert.doesNotMatch(safeRetry, /Mao Zedong|STRICTLY FORBIDDEN|uglification/i);
+  assert.match(safeRetry, /officers/i);
+  assert.match(safeRetry, /East Asian faces/i);
+});
+
+

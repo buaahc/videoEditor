@@ -5,6 +5,7 @@ import type {
   AudioRegion,
   DocumentaryColorMode,
   DocumentaryDensity,
+  DocumentaryImageProvider,
   DocumentaryMotionType,
   DocumentarySceneItem,
   ExportAspectRatio,
@@ -76,6 +77,7 @@ export interface RawStoryboardScene {
   end?: number;
   narrationSummary?: string;
   visualPrompt?: string;
+  hasHuman?: boolean;
 }
 
 const MOTION_CYCLE: DocumentaryMotionType[] = [
@@ -331,24 +333,38 @@ export function buildFallbackStoryboardWindow(
     effectiveColorMode === 'bw'
       ? 'authentic archival black-and-white monochrome 35mm film photography, rich silver-gelatin tonal contrast'
       : 'authentic muted natural documentary color grading, 35mm film photography';
-  const fallbackShots = [
-    `Wide documentary establishing landscape shot, natural morning mist over quiet mountain terrain, atmospheric realism, ${toneDesc}`,
-    `Archival-style documentary close-up of weathered paper documents, vintage maps, and brass compass on a rustic wooden table, natural window light, ${toneDesc}`,
-    `Observational documentary medium shot of stone architecture, railway tracks, and overcast sky, crisp historical details, ${toneDesc}`,
-    `Authentic documentary field photograph of misty mountain pass and historic dirt road under dramatic overcast clouds, solemn historical atmosphere, ${toneDesc}`,
+  const fallbackShots: Array<{ prompt: string; hasHuman: boolean }> = [
+    {
+      prompt: `Medium documentary photograph of two thoughtful East Asian figures in classic 20th-century period attire walking along a mountain road in morning mist, natural candid posture and authentic expressions, ${toneDesc}`,
+      hasHuman: true,
+    },
+    {
+      prompt: `Observational documentary medium shot inside a rustic room of an elder and a young assistant examining vintage paper documents and maps under soft window light, solemn natural East Asian features, ${toneDesc}`,
+      hasHuman: true,
+    },
+    {
+      prompt: `Candid documentary medium-wide shot of ordinary East Asian villagers and workers gathered beside an old stone courtyard, authentic period clothing, natural daylight and atmospheric depth, ${toneDesc}`,
+      hasHuman: true,
+    },
+    {
+      prompt: `Wide documentary establishing photograph of a historic stone bridge over a misty river valley at dawn under dramatic overcast sky, ${toneDesc}`,
+      hasHuman: false,
+    },
   ];
 
   return Array.from({ length: count }, (_, idx) => {
     const start = roundTime(chunkStart + idx * step);
     const end = idx === count - 1 ? roundTime(chunkEnd) : roundTime(chunkStart + (idx + 1) * step);
+    const picked = fallbackShots[idx % fallbackShots.length];
     return {
       id: `scene-fb-${idx}`,
       index: idx,
       start,
       end,
       narrationSummary: `${topicHint}（第 ${idx + 1} 幕纪实画面）`,
-      visualPrompt: fallbackShots[idx % fallbackShots.length],
+      visualPrompt: picked.prompt,
       motion: MOTION_CYCLE[idx % MOTION_CYCLE.length],
+      hasHuman: picked.hasHuman,
     };
   });
 }
@@ -415,6 +431,7 @@ export function parseStoryboardChunkResponse(
       narrationSummary: String(item.narrationSummary || '').trim() || `纪录片画面 ${i + 1}`,
       visualPrompt: String(item.visualPrompt || '').trim(),
       motion: MOTION_CYCLE[i % MOTION_CYCLE.length],
+      ...(typeof item.hasHuman === 'boolean' ? { hasHuman: item.hasHuman } : {}),
     });
     cursor = segEnd;
   }
@@ -501,23 +518,164 @@ export function buildDocumentaryImagePrompt(
   );
 }
 
+/**
+ * Builds rule 5 for documentary storyboard generation so Gemini (default) and other
+ * engines consistently render real human characters whenever narration involves
+ * people, teams, historical figures, labor, dialogues, or human stories—rather than
+ * substituting empty landscapes or unattended props.
+ */
+export function buildDocumentaryStoryboardPacingInstruction(
+  imageProvider: DocumentaryImageProvider = 'gemini',
+): string {
+  if (imageProvider === 'hybrid_gemini_local') {
+    return (
+      '5. 人物优先与智能混搭策略（重要）：只要音频讲述到具体人物、工作队、战士、干部、群众、互动交流、劳作或人物回忆，就必须优先安排人物画面（人物镜头应占总分镜 70%～85% 以上，设 hasHuman: true，走 Gemini 精绘人像），严禁把在讲“人做事/行进/回忆”的段落偷换成无人的空山路、空工具或空桌面；仅当旁白纯粹描写无人自然山川、建筑外观或静物特写时，才安排约 15%～30% 的纯环境空镜（设 hasHuman: false）。'
+    );
+  }
+
+  return (
+    '5. 人物主导与以人为本（极其重要）：人物是纪录片表达的核心。只要旁白涉及人物、历史人物、队伍、群众、干部、学者、对话决策、劳动生产、行军经历、时代回忆或任何与人的活动相关的叙述，都必须安排真实人物出镜（如 1～3 名主角的中近景神态、伏案研读、风雪赶路、挥锹劳作、街头交谈或人群欢呼，人物镜头应占总分镜 80%～100%，并设 hasHuman: true）。严禁将涉及人的段落偷换成“no people / 空雪路 / 空铁锹 / 空桌子”等无人空景；只有当整段旁白完全聚焦纯自然风景且没有任何人物活动时，才可最多点缀 1 幕环境空镜（不超过 15%，设 hasHuman: false），否则全片均以有血有肉的人物纪实画面为主。'
+  );
+}
+
+/**
+ * Positive-only retry prompt used when a primary documentary image prompt is rejected
+ * (for example by overly sensitive filter keywords or specific political names),
+ * preserving the human action & period setting instead of dropping to empty scenery.
+ */
+export function buildHumanPreservingRetryPrompt(
+  visualPrompt: string,
+  effectiveColorMode: EffectiveDocumentaryColorMode = 'bw',
+): string {
+  const colorDirective =
+    effectiveColorMode === 'bw'
+      ? 'authentic black-and-white monochrome archival photography, classic grayscale silver-gelatin contrast, 35mm film grain'
+      : 'realistic muted natural documentary color photography, 35mm film realism, natural daylight';
+  const cleanedSubject = sanitizeDocumentaryVisualPrompt(visualPrompt)
+    .replace(
+      /\b(Mao Zedong|Zhou Enlai|Liu Shaoqi|Zhu De|Chen Yun|Deng Xiaoping|Jiang Zemin|Hu Jintao|Xi Jinping|Communist Party of China|CPC)\b/gi,
+      'solemn Chinese historical leadership',
+    )
+    .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const subject =
+    cleanedSubject ||
+    'Medium realistic documentary photograph of dignified East Asian historical figures in classic period attire working together in natural light';
+  const hasHuman = HUMAN_SUBJECT_RE.test(subject);
+  const humanAnchor = hasHuman
+    ? 'dignified natural East Asian faces, balanced proportions, authentic period clothing, '
+    : 'including natural East Asian documentary figures in authentic period attire within the scene, ';
+
+  return `${subject}. ${humanAnchor}${colorDirective}, realistic observational documentary photography, no text, no watermarks.`;
+}
+
 export function buildFallbackDocumentaryPrompt(
   titleHint?: string,
   sceneIndex = 0,
   effectiveColorMode: EffectiveDocumentaryColorMode = 'bw',
+  preferHuman = true,
 ): string {
   const colorDirective =
     effectiveColorMode === 'bw'
       ? 'strictly black-and-white monochrome archival photography, classic grayscale film grain'
       : 'realistic muted natural documentary color photography, 35mm film realism';
-  const variants = [
+
+  const humanVariants = [
+    `Medium realistic documentary photograph of two dignified East Asian elders and scholars in classic 20th-century attire conversing beside a wooden table near a sunlit window, natural candid expressions, ${colorDirective}, no text.`,
+    `Realistic observational documentary photograph of three Chinese villagers and workers in simple period jackets walking together along a stone country road in morning mist, natural proportions and authentic expressions, ${colorDirective}, no text.`,
+    `Candid realistic archival-style documentary portrait of a calm East Asian researcher in vintage coat reading aged paper maps under soft directional lamp light, dignified demeanor, ${colorDirective}, no text.`,
+    `Wide-medium documentary photograph of ordinary Chinese citizens standing in a historic brick courtyard during quiet afternoon light, authentic period atmosphere, ${colorDirective}, no text.`,
+  ];
+
+  const sceneryVariants = [
     `Wide realistic documentary landscape photograph of northern mountains and winding country road under moody overcast sky, natural atmospheric haze, ${colorDirective}, no text.`,
     `Realistic documentary still photograph of a quiet historical courtyard with aged brick walls, wooden beams, and soft afternoon light, authentic period details, ${colorDirective}, no text.`,
     `Realistic archival-inspired documentary photograph of a vintage railway bridge spanning a misty river valley at dawn, cinematic natural lighting, ${colorDirective}, no text.`,
     `Close-up realistic documentary photograph of weathered historical maps, fountain pen, and linen-bound notebook resting on a dark timber desk near a window, natural side lighting, ${colorDirective}, no text.`,
   ];
-  const base = `${variants[sceneIndex % variants.length]} ${DOCUMENTARY_COMPLIANCE_GUARD_EN}`;
+
+  const pool = preferHuman ? humanVariants : sceneryVariants;
+  const base = `${pool[sceneIndex % pool.length]} Solemn, respectful, historically authentic documentary realism.`;
   return titleHint?.trim() ? `Theme: ${titleHint.trim()}. ${base}` : base;
+}
+
+const HUMAN_SUBJECT_RE =
+  /\b(person|people|man|men|woman|women|boy|boys|girl|girls|child|children|soldier|soldiers|officer|officers|leader|leaders|cadre|cadres|crowd|crowds|villager|villagers|worker|workers|figure|figures|portrait|portraits|face|faces|facial|hand|hands|general|generals|commander|commanders|marshal|marshals|student|students|youth|youths|elder|elders|peasant|peasants|hero|heroes|troop|troops|civilian|civilians|citizen|citizens|artisan|artisans|farmer|farmers|doctor|doctors|nurse|nurses|teacher|teachers|crew|scholar|scholars|researcher|researchers|official|officials|comrade|comrades|historian|historians|speaker|speakers|delegate|delegates|refugee|refugees|sailor|sailors|pilot|pilots|engineer|engineers|reporter|reporters|journalist|journalists|marching|speech|salute|handshake|silhouette|silhouettes)\b/i;
+
+/**
+ * Routes scenes in hybrid mode: any scene with human faces, bodies, hands, crowds,
+ * or explicit `hasHuman === true` goes to Gemini for faithful portraits; pure landscape,
+ * architecture, object, and archive B-roll shots go to local FLUX at 0 cost.
+ */
+export function classifySceneNeedsGeminiPortrait(scene: {
+  visualPrompt: string;
+  hasHuman?: boolean;
+}): boolean {
+  if (scene.hasHuman === true) return true;
+  const prompt = (scene.visualPrompt || '').trim();
+  if (!prompt) return false;
+  return HUMAN_SUBJECT_RE.test(prompt);
+}
+
+export function summarizeHybridRouting(
+  storyboard: ReadonlyArray<DocumentarySceneItem>,
+): { geminiCount: number; localCount: number } {
+  let geminiCount = 0;
+  let localCount = 0;
+  for (const s of storyboard) {
+    if (s.routeProvider === 'local_sd') localCount += 1;
+    else if (s.routeProvider === 'gemini') geminiCount += 1;
+  }
+  return { geminiCount, localCount };
+}
+
+/**
+ * Builds a concise, positive-only photographic prompt tailored for diffusion models
+ * (FLUX.1-schnell, Z-Image-Turbo, Kolors, FLUX.2 Klein).
+ * Avoids LLM compliance prose, negative/distortion keywords ("uglification", "deformed"),
+ * leader name-stuffing, and raw Chinese UI titles that degrade CLIP/T5 portrait quality.
+ */
+export function buildDiffusionDocumentaryImagePrompt(
+  visualPrompt: string,
+  effectiveColorMode: EffectiveDocumentaryColorMode = 'bw',
+): string {
+  const cleaned = sanitizeDocumentaryVisualPrompt(visualPrompt)
+    .replace(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const subject =
+    cleaned ||
+    'Medium documentary photograph of historic courtyard with stone walls and morning mist';
+  const hasHuman = HUMAN_SUBJECT_RE.test(subject);
+  const portraitCue = hasHuman
+    ? 'natural facial anatomy, balanced realistic features, natural skin texture, authentic candid expression, natural posture, '
+    : '';
+  const styleCue =
+    effectiveColorMode === 'bw'
+      ? 'authentic 35mm black-and-white archival documentary photography, silver-gelatin monochrome contrast, natural daylight, subtle film grain, sharp focus'
+      : 'authentic 35mm historical documentary color photography, muted natural film tones, natural daylight, subtle film grain, sharp focus';
+
+  return `${subject}, ${portraitCue}${styleCue}`;
+}
+
+export function buildDiffusionFallbackDocumentaryPrompt(
+  sceneIndex = 0,
+  effectiveColorMode: EffectiveDocumentaryColorMode = 'bw',
+): string {
+  const styleCue =
+    effectiveColorMode === 'bw'
+      ? 'authentic 35mm black-and-white archival documentary photography, silver-gelatin monochrome contrast, subtle film grain, sharp focus'
+      : 'authentic 35mm historical documentary color photography, muted natural film tones, subtle film grain, sharp focus';
+  const variants = [
+    `Wide documentary landscape photograph of northern mountain ridges and winding country road under soft morning mist, atmospheric depth, ${styleCue}`,
+    `Medium documentary photograph of a quiet historic brick courtyard with timber eaves and soft side window light, period realism, ${styleCue}`,
+    `Documentary photograph of an old stone railway bridge spanning a misty river valley at dawn, crisp natural lighting, ${styleCue}`,
+    `Still-life documentary photograph of aged linen-bound notebook, brass compass, and paper maps on a dark wooden desk, natural light, ${styleCue}`,
+  ];
+  return variants[sceneIndex % variants.length];
 }
 
 export function buildKenBurnsFilter(params: {
@@ -630,12 +788,91 @@ export function buildSceneClipFfmpegArgs(options: {
   ];
 }
 
-export const DOCUMENTARY_COVER_INTRO_SECONDS = 0.125;
+export const DOCUMENTARY_COVER_INTRO_SECONDS = 2;
+
+export interface CoverMotionAllocation {
+  coverIntroDur: number;
+  shots: DocumentaryMotionShot[];
+}
 
 /**
- * Renders a brief 3-frame (0.125s at 24fps) cover clip matching exact output
+ * Allocates at least `minCoverSeconds` (2s) at the start of the documentary video
+ * for the uploaded cover image by trimming the leading Ken Burns shot(s) cleanly
+ * so total video length matches the narration without leaving <0.2s sliver clips.
+ */
+export function allocateCoverIntroToMotionShots(
+  motionShots: ReadonlyArray<DocumentaryMotionShot>,
+  hasCover: boolean,
+  minCoverSeconds: number = DOCUMENTARY_COVER_INTRO_SECONDS,
+): CoverMotionAllocation {
+  if (!hasCover || motionShots.length === 0) {
+    return {
+      coverIntroDur: 0,
+      shots: motionShots.map((s) => ({ ...s })),
+    };
+  }
+
+  let coverIntroDur = roundTime(Math.max(2, minCoverSeconds));
+  const totalDuration = roundTime(
+    motionShots.reduce((sum, s) => sum + Math.max(0.2, s.duration), 0),
+  );
+
+  // If the entire audio clip is <= coverIntroDur + 0.2s, hold the cover for at least coverIntroDur
+  // (or full clip duration if slightly above coverIntroDur) without producing tiny sliver shots.
+  if (totalDuration <= roundTime(coverIntroDur + 0.2)) {
+    return {
+      coverIntroDur: roundTime(Math.max(coverIntroDur, totalDuration)),
+      shots: [],
+    };
+  }
+
+  const remainingShots: DocumentaryMotionShot[] = [];
+  let toDeduct = coverIntroDur;
+
+  for (let i = 0; i < motionShots.length; i += 1) {
+    const shot = motionShots[i];
+    const dur = roundTime(Math.max(0.2, shot.duration));
+    if (toDeduct <= 0.001) {
+      remainingShots.push({ ...shot, duration: dur });
+      continue;
+    }
+
+    if (dur - toDeduct >= 0.2) {
+      const nextDur = roundTime(dur - toDeduct);
+      const newStart = roundTime(shot.start + toDeduct);
+      remainingShots.push({
+        ...shot,
+        start: newStart,
+        end: roundTime(newStart + nextDur),
+        duration: nextDur,
+      });
+      toDeduct = 0;
+    } else if (dur > toDeduct) {
+      // dur - toDeduct is (0, 0.2): absorb the tiny <0.2s remainder into the cover intro
+      // so the cover holds slightly over 2s and the next scene starts cleanly at full length.
+      coverIntroDur = roundTime(coverIntroDur + (dur - toDeduct));
+      toDeduct = 0;
+    } else {
+      // Consume this shot completely and deduct the remainder from subsequent shots.
+      toDeduct = roundTime(toDeduct - dur);
+    }
+  }
+
+  return {
+    coverIntroDur,
+    shots: remainingShots.map((s, idx) => ({
+      ...s,
+      shotIndex: idx,
+      isFirstShot: idx === 0,
+    })),
+  };
+}
+
+/**
+ * Renders an opening cover clip (minimum 2.0s = 48 frames at 24fps) matching exact output
  * dimensions and codec settings so platforms that extract Frame 0 as thumbnail
- * (Douyin, WeChat Channels, Xiaohongshu, browsers) show the uploaded cover.
+ * (Douyin, WeChat Channels, Xiaohongshu, browsers) display the uploaded cover clearly
+ * for at least 2 seconds before transitioning into the documentary scenes.
  */
 export function buildCoverIntroClipFfmpegArgs(options: {
   coverImagePath: string;

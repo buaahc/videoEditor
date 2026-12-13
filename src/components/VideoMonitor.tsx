@@ -40,6 +40,8 @@ import type {
   AudioRegion,
   DocumentaryColorMode,
   DocumentaryDensity,
+  DocumentaryImageProvider,
+  DocumentaryVoiceMode,
   EditMode,
   ExportAspectRatio,
   SplitSegmentInput,
@@ -93,12 +95,16 @@ interface VideoMonitorProps {
   aspectRatio?: ExportAspectRatio;
   documentaryColorMode?: DocumentaryColorMode;
   documentaryDensity?: DocumentaryDensity;
+  documentaryImageProvider?: DocumentaryImageProvider;
+  documentaryVoiceMode?: DocumentaryVoiceMode;
   generatedDocumentaries?: Record<string, GeneratedDocumentaryEntry>;
   isGeneratingAiVideo?: boolean;
+  playbackError?: string | null;
   onMarkSlotRange: (slotId: string, mode: EditMode) => void;
   onLoadedMetadata: () => void;
   onTimeUpdate: () => void;
   onPlayStateChange: (playing: boolean) => void;
+  onMediaError?: (mediaErr: MediaError | null) => void;
 }
 
 export const PLAYBACK_RATE_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
@@ -156,13 +162,17 @@ export function VideoMonitor({
   onRegenerateDocumentarySlot,
   aspectRatio = '9:16',
   documentaryColorMode = 'bw',
-  documentaryDensity = 'economy',
+  documentaryDensity = 'detailed',
+  documentaryImageProvider = 'gemini',
+  documentaryVoiceMode = 'original',
   generatedDocumentaries = {},
   isGeneratingAiVideo = false,
+  playbackError = null,
   onMarkSlotRange,
   onLoadedMetadata,
   onTimeUpdate,
   onPlayStateChange,
+  onMediaError,
 }: VideoMonitorProps) {
   const activeRegion = getActiveRegionAtTime(currentTime, regions);
   const progressPct = duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
@@ -186,13 +196,19 @@ export function VideoMonitor({
             onPlay={() => onPlayStateChange(true)}
             onPause={() => onPlayStateChange(false)}
             onEnded={() => onPlayStateChange(false)}
+            onError={(e) => onMediaError?.(e.currentTarget.error)}
             className={isAudioOnly ? 'sr-only' : 'max-w-full max-h-full object-contain cursor-pointer'}
           />
 
           {isAudioOnly && (
             <div
               data-testid="audio-monitor-stage"
-              className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-5 py-2 bg-[radial-gradient(circle_at_50%_35%,rgba(56,189,248,0.12),rgba(9,10,13,0.96)_68%)]"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) {
+                  onTogglePlay();
+                }
+              }}
+              className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-5 py-2 bg-[radial-gradient(circle_at_50%_35%,rgba(56,189,248,0.12),rgba(9,10,13,0.96)_68%)] cursor-pointer"
             >
               <div className="w-full max-w-lg flex items-center justify-center gap-3 min-w-0 shrink-0">
                 <button
@@ -276,6 +292,17 @@ export function VideoMonitor({
           )}
         </div>
       </div>
+
+      {/* Playback error alert (if media fails to decode or stream) */}
+      {playbackError && (
+        <div
+          role="alert"
+          data-testid="playback-error-banner"
+          className="mx-3 mb-1.5 px-3 py-1.5 rounded-md border border-rose-500/45 bg-rose-500/12 text-[11px] text-rose-200 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span>{playbackError}</span>
+        </div>
+      )}
 
       {/* Transport & Multi-Slot Manual Range Controls */}
       <div className="px-4 py-2 border-t border-[#202530] bg-[#13161D] flex flex-col gap-2 shrink-0 min-h-0 max-h-[68%]">
@@ -500,6 +527,8 @@ export function VideoMonitor({
                       aspectRatio,
                       colorMode: documentaryColorMode,
                       density: documentaryDensity,
+                      imageProvider: documentaryImageProvider,
+                      voiceMode: documentaryVoiceMode,
                       coverId: resolvedCover.coverId,
                       regions,
                     })
@@ -587,9 +616,11 @@ export function VideoMonitor({
                           isThisSlotPlaying ? `停止播放选段 ${slotNum}` : `播放选段 ${slotNum}`
                         }
                         title={
-                          isThisSlotPlaying
-                            ? `停止播放选段 ${slotNum}`
-                            : `从当前位置播放选段 ${slotNum}（若在选段外则从首帧起播）`
+                          !hasValidRange
+                            ? '请先点击「设起点」和「设终点」选好区间后播放本段'
+                            : isThisSlotPlaying
+                              ? `停止播放选段 ${slotNum}`
+                              : `从当前位置播放选段 ${slotNum}（若在选段外则从首帧起播）`
                         }
                         onClick={(e) => {
                           e.stopPropagation();
@@ -613,7 +644,11 @@ export function VideoMonitor({
                         type="button"
                         disabled={!hasValidRange}
                         aria-label={`重新播放选段 ${slotNum}`}
-                        title={`从选段 ${slotNum} 的首帧重新播放`}
+                        title={
+                          !hasValidRange
+                            ? '请先点击「设起点」和「设终点」选好区间后重新播放本段'
+                            : `从选段 ${slotNum} 的首帧重新播放`
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
                           onReplaySlotRange(slot.id);

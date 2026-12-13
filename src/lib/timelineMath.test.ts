@@ -16,37 +16,52 @@ import {
   mergeIntervals,
   parseTimecode,
   projectRegionsToSubrange,
+  resolveCutPlaybackAction,
   stepTimeValue,
   timeToFrame,
 } from './timelineMath.ts';
 import type { AudioRegion, TranscriptSegment } from './types.ts';
 
-test('appendSplitSegment creates 视频0/视频1/视频2 cleanly by end time, playhead, or midpoint', () => {
+test('appendSplitSegment appends 视频0/视频1/视频2 without ever mutating existing segment bounds', () => {
   // Empty -> 视频0 covering full duration
   const init = appendSplitSegment([], 12, 30);
   assert.deepEqual(init, [{ title: '视频0', start: 0, end: 12 }]);
 
-  // Shortened end -> appends 视频1 from shortened end to duration
+  // Shortened end -> appends 视频1 from shortened end to duration, preserving 视频0
   const shortened = appendSplitSegment([{ title: '视频0', start: 0, end: 5 }], 12, 30);
   assert.deepEqual(shortened, [
     { title: '视频0', start: 0, end: 5 },
     { title: '视频1', start: 5, end: 12 },
   ]);
 
-  // Playhead inside last segment -> splits at playhead frame
+  // Playhead inside full-length 视频0 -> NEVER mutates 视频0; new 视频1 starts at playhead
   const atPlayhead = appendSplitSegment([{ title: '视频0', start: 0, end: 12 }], 12, 30, 4.2);
-  assert.equal(atPlayhead.length, 2);
-  assert.equal(atPlayhead[0].title, '视频0');
-  assert.equal(atPlayhead[0].end, 4.2);
-  assert.equal(atPlayhead[1].title, '视频1');
-  assert.equal(atPlayhead[1].start, 4.2);
-  assert.equal(atPlayhead[1].end, 12);
+  assert.deepEqual(atPlayhead, [
+    { title: '视频0', start: 0, end: 12 },
+    { title: '视频1', start: 4.2, end: 12 },
+  ]);
 
-  // Midpoint split when playhead is at 0
-  const mid = appendSplitSegment([{ title: '视频0', start: 0, end: 12 }], 12, 30, 0);
-  assert.deepEqual(mid, [
-    { title: '视频0', start: 0, end: 6 },
-    { title: '视频1', start: 6, end: 12 },
+  // Playhead at 0 on full-length 视频0 -> NEVER splits 视频0; appends 视频1 cleanly
+  const atZero = appendSplitSegment([{ title: '视频0', start: 0, end: 12 }], 12, 30, 0);
+  assert.deepEqual(atZero, [
+    { title: '视频0', start: 0, end: 12 },
+    { title: '视频1', start: 0, end: 12 },
+  ]);
+
+  // Multiple existing segments including a deleted middle one -> all existing bounds stay intact & title never collides
+  const multi = appendSplitSegment(
+    [
+      { title: '视频0', start: 0, end: 3 },
+      { title: '视频2', start: 5, end: 12 },
+    ],
+    12,
+    30,
+    8.5,
+  );
+  assert.deepEqual(multi, [
+    { title: '视频0', start: 0, end: 3 },
+    { title: '视频2', start: 5, end: 12 },
+    { title: '视频3', start: 8.5, end: 12 },
   ]);
 });
 
@@ -194,5 +209,204 @@ test('applyRangeToSegmentBounds preserves 25fps audio times and clamps cleanly',
   // Enforces minimum 1-frame / 0.04s gap
   assert.deepEqual(applyRangeToSegmentBounds(2.0, 2.0, 12.04, 25), { start: 2.0, end: 2.04 });
 });
+
+test('resolveCutPlaybackAction handles mid-clip cuts, trailing cuts, leading cuts, and all-cut media', () => {
+  const midCut: AudioRegion[] = [
+    { id: 'c1', start: 3, end: 5, mode: 'cut', label: '中段剪除', intensity: 0.85, fadeMs: 25 },
+  ];
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 4,
+      duration: 12,
+      regions: midCut,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+    }),
+    { type: 'seek', targetTime: 5.02 },
+  );
+
+  // Trailing cut [10..12]: initial Play rewinds to 0 instead of pausing, continuous Play pauses at end-of-kept
+  const trailingCut: AudioRegion[] = [
+    { id: 'c2', start: 10, end: 12, mode: 'cut', label: '结尾剪除', intensity: 0.85, fadeMs: 25 },
+  ];
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 11,
+      duration: 12,
+      regions: trailingCut,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+    }),
+    { type: 'seek', targetTime: 0 },
+  );
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 10.02,
+      duration: 12,
+      regions: trailingCut,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: false,
+    }),
+    { type: 'pause', reason: 'end-of-kept' },
+  );
+
+  // Leading cut [0..2] + trailing cut [10..12]: initial Play from end/trailing rewinds to 2.02
+  const bothEndsCut: AudioRegion[] = [
+    { id: 'c0', start: 0, end: 2, mode: 'cut', label: '开头剪除', intensity: 0.85, fadeMs: 25 },
+    { id: 'c2', start: 10, end: 12, mode: 'cut', label: '结尾剪除', intensity: 0.85, fadeMs: 25 },
+  ];
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 11,
+      duration: 12,
+      regions: bothEndsCut,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+    }),
+    { type: 'seek', targetTime: 2.02 },
+  );
+
+  // All cut [0..12]: refuses to play and reports all-cut
+  const allCut: AudioRegion[] = [
+    { id: 'all', start: 0, end: 12, mode: 'cut', label: '全剪', intensity: 0.85, fadeMs: 25 },
+  ];
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 5,
+      duration: 12,
+      regions: allCut,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+    }),
+    { type: 'pause', reason: 'all-cut' },
+  );
+
+  // Raw-audio comparison mode or range playback disables cut skipping
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 4,
+      duration: 12,
+      regions: midCut,
+      previewProcessed: false,
+      disableCutSkip: false,
+      isInitialPlay: true,
+    }),
+    { type: 'none' },
+  );
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 12,
+      duration: 12,
+      regions: midCut,
+      previewProcessed: false,
+      disableCutSkip: false,
+      isInitialPlay: true,
+      ended: true,
+    }),
+    { type: 'seek', targetTime: 0 },
+  );
+});
+
+test('resolveCutPlaybackAction enforces cut-skipping within bounded selection slot ranges', () => {
+  const regions: AudioRegion[] = [
+    { id: 'c1', start: 2, end: 4, mode: 'cut', label: '剪除1', intensity: 0.85, fadeMs: 25 },
+    { id: 'c2', start: 7, end: 9, mode: 'cut', label: '剪除2', intensity: 0.85, fadeMs: 25 },
+  ];
+
+  // Mid-slot cut [2..4] inside slot [1..8] jumps cleanly to 4.02
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 2.01,
+      duration: 12,
+      regions,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: false,
+      rangeStart: 1,
+      rangeEnd: 8,
+    }),
+    { type: 'seek', targetTime: 4.02 },
+  );
+
+  // Leading cut at start of slot [2..6]: initial play jumps immediately to 4.02
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 2.0,
+      duration: 12,
+      regions,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+      rangeStart: 2,
+      rangeEnd: 6,
+    }),
+    { type: 'seek', targetTime: 4.02 },
+  );
+
+  // Trailing cut [7..9] clipped by slot [5..8.5]: continuous play pauses at end-of-kept, initial play rewinds to 5
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 7.01,
+      duration: 12,
+      regions,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: false,
+      rangeStart: 5,
+      rangeEnd: 8.5,
+    }),
+    { type: 'pause', reason: 'end-of-kept' },
+  );
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 7.5,
+      duration: 12,
+      regions,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+      rangeStart: 5,
+      rangeEnd: 8.5,
+    }),
+    { type: 'seek', targetTime: 5 },
+  );
+
+  // Entire slot [2..4] covered by cut -> pauses with all-cut
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 2.0,
+      duration: 12,
+      regions,
+      previewProcessed: true,
+      disableCutSkip: false,
+      isInitialPlay: true,
+      rangeStart: 2,
+      rangeEnd: 4,
+    }),
+    { type: 'pause', reason: 'all-cut' },
+  );
+
+  // Raw comparison mode inside slot [2..4] allows playing cut audio
+  assert.deepEqual(
+    resolveCutPlaybackAction({
+      currentTime: 2.0,
+      duration: 12,
+      regions,
+      previewProcessed: false,
+      disableCutSkip: false,
+      isInitialPlay: true,
+      rangeStart: 2,
+      rangeEnd: 4,
+    }),
+    { type: 'none' },
+  );
+});
+
+
 
 

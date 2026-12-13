@@ -160,7 +160,7 @@ test('edits outside segment range do not invalidate cache key, while edits insid
     clipEnd: 200,
     aspectRatio: '16:9',
     colorMode: 'bw',
-    density: 'detailed',
+    density: 'economy',
     regions: [],
   });
   const changedCoverKey = buildDocumentaryCacheKey({
@@ -172,6 +172,24 @@ test('edits outside segment range do not invalidate cache key, while edits insid
     coverId: 'cover-123',
     regions: [],
   });
+  const changedProviderKey = buildDocumentaryCacheKey({
+    clipStart: 100,
+    clipEnd: 200,
+    aspectRatio: '16:9',
+    colorMode: 'bw',
+    density: 'economy',
+    imageProvider: 'siliconflow_flux_schnell',
+    regions: [],
+  });
+  const changedVoiceModeKey = buildDocumentaryCacheKey({
+    clipStart: 100,
+    clipEnd: 200,
+    aspectRatio: '16:9',
+    colorMode: 'bw',
+    density: 'economy',
+    voiceMode: 'ai_charon',
+    regions: [],
+  });
 
   assert.equal(withOutsideKey, baseKey);
   assert.notEqual(withInsideKey, baseKey);
@@ -179,6 +197,8 @@ test('edits outside segment range do not invalidate cache key, while edits insid
   assert.notEqual(changedColorKey, baseKey);
   assert.notEqual(changedDensityKey, baseKey);
   assert.notEqual(changedCoverKey, baseKey);
+  assert.notEqual(changedProviderKey, baseKey);
+  assert.notEqual(changedVoiceModeKey, baseKey);
 });
 
 test('resolveDocumentaryCoverForRange resolves uploaded cover consistently for synced slot and export segment', () => {

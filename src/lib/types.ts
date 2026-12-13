@@ -8,6 +8,39 @@ export type DocumentaryColorMode = 'bw' | 'color';
 
 export type DocumentaryDensity = 'economy' | 'balanced' | 'detailed';
 
+export type DocumentaryImageProvider =
+  | 'gemini'
+  | 'hybrid_gemini_local'
+  | 'siliconflow_flux_schnell'
+  | 'siliconflow_flux_dev'
+  | 'fal_flux_klein'
+  | 'fal_flux_schnell'
+  | 'local_sd';
+
+export type DocumentaryVoiceMode =
+  | 'original'
+  | 'ai_charon'
+  | 'ai_fenrir'
+  | 'ai_kore'
+  | 'ai_puck';
+
+export interface DocumentaryProviderStatus {
+  id: DocumentaryImageProvider;
+  label: string;
+  shortLabel: string;
+  vendor: 'gemini' | 'siliconflow' | 'fal' | 'local' | 'hybrid';
+  modelId: string;
+  envVarName:
+    | 'GEMINI_API_KEY'
+    | 'SILICONFLOW_API_KEY'
+    | 'FAL_KEY'
+    | 'LOCAL_IMAGE_API_URL'
+    | 'GEMINI_API_KEY + LOCAL_IMAGE_API_URL';
+  costHint: string;
+  desc: string;
+  configured: boolean;
+}
+
 export interface AudioRegion {
   id: string;
   start: number;
@@ -64,6 +97,8 @@ export interface DocumentarySceneItem {
   visualPrompt: string;
   motion: DocumentaryMotionType;
   imageGenerated?: boolean;
+  hasHuman?: boolean;
+  routeProvider?: 'gemini' | 'local_sd';
 }
 
 export interface ExportResult {
@@ -79,6 +114,15 @@ export interface ExportResult {
   storyboard?: DocumentarySceneItem[];
 }
 
+export interface SegmentVideoIntro {
+  title: string;
+  hook: string;
+  body: string;
+  takeaway: string;
+  topics: string[];
+  generatedAt: string;
+}
+
 export interface SplitSegmentInput {
   id: string;
   title: string;
@@ -89,6 +133,7 @@ export interface SplitSegmentInput {
   coverName?: string;
   coverDataUrl?: string;
   coverMimeType?: string;
+  videoIntro?: SegmentVideoIntro;
 }
 
 export interface BatchExportItemResult extends ExportResult {
@@ -109,8 +154,24 @@ export interface DocumentaryJobStatusResponse {
   title: string;
   colorMode?: DocumentaryColorMode;
   density?: DocumentaryDensity;
+  imageProvider?: DocumentaryImageProvider;
+  voiceMode?: DocumentaryVoiceMode;
   storyboard: DocumentarySceneItem[];
   result?: ExportResult & { previewUrl?: string };
+  error?: string;
+}
+
+export interface ExportJobStatusResponse {
+  jobId: string;
+  mode: 'single' | 'batch';
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: string;
+  progressPct: number;
+  completedItems: number;
+  totalItems: number;
+  currentItemTitle?: string;
+  result?: ExportResult & { previewUrl?: string };
+  items?: BatchExportItemResult[];
   error?: string;
 }
 

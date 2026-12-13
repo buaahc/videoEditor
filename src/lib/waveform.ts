@@ -4,6 +4,35 @@ export interface WaveformData {
   hasAudio: boolean;
 }
 
+export async function fetchServerWaveform(
+  fileId: string,
+  fallbackUrl?: string,
+  targetBars = 900,
+): Promise<WaveformData> {
+  try {
+    const res = await fetch(
+      `/api/media/waveform/${encodeURIComponent(fileId)}?bars=${encodeURIComponent(String(targetBars))}`,
+      { cache: 'no-store' },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Partial<WaveformData>;
+      if (Array.isArray(data.peaks) && data.peaks.length > 0) {
+        return {
+          peaks: data.peaks,
+          duration: Number(data.duration || 0),
+          hasAudio: data.hasAudio !== false,
+        };
+      }
+    }
+  } catch {
+    // Fall back to client-side decoding when available
+  }
+  if (fallbackUrl) {
+    return extractWaveformFromUrl(fallbackUrl, targetBars);
+  }
+  return { peaks: new Array(targetBars).fill(0.12), duration: 0, hasAudio: true };
+}
+
 export async function extractWaveformFromUrl(
   url: string,
   targetBars = 900,

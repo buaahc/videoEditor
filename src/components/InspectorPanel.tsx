@@ -4,10 +4,9 @@ import {
   computeOutputDuration,
   formatTimecode,
   intensityToCutoffHz,
-  roundTime,
+  timeToFrame,
 } from '../lib/timelineMath.ts';
 import type { AudioRegion, EditMode, VideoProbeInfo } from '../lib/types.ts';
-import { TimecodeInput } from './TimecodeInput.tsx';
 
 interface InspectorPanelProps {
   probe: VideoProbeInfo;
@@ -16,7 +15,11 @@ interface InspectorPanelProps {
   exportSegmentsNode?: ReactNode;
   onUpdateRegion: (id: string, patch: Partial<AudioRegion>) => void;
   onDeleteRegion: (id: string) => void;
-  onPlayRange: (start: number, end: number) => void;
+  onPlayRange: (
+    start: number,
+    end: number,
+    options?: { allowCutAudio?: boolean },
+  ) => void;
   onChangeVideoPath?: (nextPath: string) => void;
 }
 
@@ -117,13 +120,17 @@ export function InspectorPanel({
             </p>
           </div>
 
-          {/* Time Fine-Tuning */}
-          <div className="space-y-2">
+          {/* Read-Only Time Display (adjust in 模糊/剪除区间) */}
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[#94A3B8]">起止时间（支持手输）</span>
+              <span className="text-xs font-medium text-[#94A3B8]">起止时间（只读）</span>
               <button
                 type="button"
-                onClick={() => onPlayRange(selectedRegion.start, selectedRegion.end)}
+                onClick={() =>
+                  onPlayRange(selectedRegion.start, selectedRegion.end, {
+                    allowCutAudio: selectedRegion.mode === 'cut',
+                  })
+                }
                 className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300 whitespace-nowrap cursor-pointer"
               >
                 <Play className="w-3 h-3" aria-hidden="true" />
@@ -132,96 +139,48 @@ export function InspectorPanel({
             </div>
 
             <div className="grid grid-cols-2 gap-2">
-              <div className="rounded-lg bg-[#0F1115] border border-[#252A36] p-2">
-                <div className="text-[11px] text-[#7B879B] mb-1">开始</div>
-                <TimecodeInput
-                  ariaLabel="区间开始时间"
-                  value={selectedRegion.start}
-                  min={0}
-                  max={Math.max(0, selectedRegion.end - 0.05)}
-                  onChange={(next) => {
-                    if (next !== null) {
-                      onUpdateRegion(selectedRegion.id, { start: next });
-                    }
-                  }}
-                  className="w-full mb-1.5 text-[11px]"
-                />
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label="开始时间提前 0.05 秒"
-                    onClick={() =>
-                      onUpdateRegion(selectedRegion.id, {
-                        start: Math.max(0, roundTime(selectedRegion.start - 0.05)),
-                      })
-                    }
-                    className="flex-1 py-0.5 rounded bg-[#1B2029] text-[11px] font-mono text-[#CBD5E1] hover:bg-[#252C38] cursor-pointer"
-                  >
-                    -0.05s
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="开始时间延后 0.05 秒"
-                    onClick={() =>
-                      onUpdateRegion(selectedRegion.id, {
-                        start: Math.min(
-                          selectedRegion.end - 0.05,
-                          roundTime(selectedRegion.start + 0.05),
-                        ),
-                      })
-                    }
-                    className="flex-1 py-0.5 rounded bg-[#1B2029] text-[11px] font-mono text-[#CBD5E1] hover:bg-[#252C38] cursor-pointer"
-                  >
-                    +0.05s
-                  </button>
+              <div className="rounded-lg bg-[#0F1115] border border-[#252A36] p-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] text-[#7B879B]">开始</span>
+                  <span className="text-[10px] text-[#64748B]">只读</span>
                 </div>
+                <div
+                  aria-label="区间开始时间（只读）"
+                  data-testid="inspector-region-start-readonly"
+                  className="w-full px-2 py-1 rounded bg-[#0C0F14] border border-[#1E2430] font-mono tabular-nums text-[11px] font-medium text-[#CBD5E1] select-text"
+                >
+                  {formatTimecode(selectedRegion.start)}
+                </div>
+                {probe.fps > 0 && (
+                  <div className="font-mono tabular-nums text-[10px] text-[#64748B]">
+                    第 {timeToFrame(selectedRegion.start, probe.fps)} 帧
+                  </div>
+                )}
               </div>
 
-              <div className="rounded-lg bg-[#0F1115] border border-[#252A36] p-2">
-                <div className="text-[11px] text-[#7B879B] mb-1">结束</div>
-                <TimecodeInput
-                  ariaLabel="区间结束时间"
-                  value={selectedRegion.end}
-                  min={Math.min(probe.duration, selectedRegion.start + 0.05)}
-                  max={probe.duration}
-                  onChange={(next) => {
-                    if (next !== null) {
-                      onUpdateRegion(selectedRegion.id, { end: next });
-                    }
-                  }}
-                  className="w-full mb-1.5 text-[11px]"
-                />
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label="结束时间提前 0.05 秒"
-                    onClick={() =>
-                      onUpdateRegion(selectedRegion.id, {
-                        end: Math.max(
-                          selectedRegion.start + 0.05,
-                          roundTime(selectedRegion.end - 0.05),
-                        ),
-                      })
-                    }
-                    className="flex-1 py-0.5 rounded bg-[#1B2029] text-[11px] font-mono text-[#CBD5E1] hover:bg-[#252C38] cursor-pointer"
-                  >
-                    -0.05s
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="结束时间延后 0.05 秒"
-                    onClick={() =>
-                      onUpdateRegion(selectedRegion.id, {
-                        end: Math.min(probe.duration, roundTime(selectedRegion.end + 0.05)),
-                      })
-                    }
-                    className="flex-1 py-0.5 rounded bg-[#1B2029] text-[11px] font-mono text-[#CBD5E1] hover:bg-[#252C38] cursor-pointer"
-                  >
-                    +0.05s
-                  </button>
+              <div className="rounded-lg bg-[#0F1115] border border-[#252A36] p-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] text-[#7B879B]">结束</span>
+                  <span className="text-[10px] text-[#64748B]">只读</span>
                 </div>
+                <div
+                  aria-label="区间结束时间（只读）"
+                  data-testid="inspector-region-end-readonly"
+                  className="w-full px-2 py-1 rounded bg-[#0C0F14] border border-[#1E2430] font-mono tabular-nums text-[11px] font-medium text-[#CBD5E1] select-text"
+                >
+                  {formatTimecode(selectedRegion.end)}
+                </div>
+                {probe.fps > 0 && (
+                  <div className="font-mono tabular-nums text-[10px] text-[#64748B]">
+                    第 {timeToFrame(selectedRegion.end, probe.fps)} 帧
+                  </div>
+                )}
               </div>
             </div>
+
+            <p className="text-[10px] text-[#6E7A8F] leading-snug">
+              起止时间仅支持在中间「模糊/剪除区间」通过设起点 / 设终点调整，调整后将自动同步到已标记区间。
+            </p>
           </div>
 
           {/* Muffle Intensity Slider */}
@@ -261,7 +220,7 @@ export function InspectorPanel({
         </div>
       ) : (
         <div className="p-4 border-b border-[#242934] text-xs text-[#7B879B] leading-relaxed">
-          点击时间轴或左侧列表中的任意处理区间，可在此微调起止时间、切换模糊/哔声/静音/剪除模式或调节模糊程度。
+          点击时间轴或左侧「已标记处理区间」中的任意区间，可在此查看起止时间、切换模糊/哔声/静音/剪除模式或调节模糊程度（起止时间请在「模糊/剪除区间」调整）。
         </div>
       )}
 

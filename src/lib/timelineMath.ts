@@ -201,6 +201,106 @@ export function getActiveRegionAtTime(
   return null;
 }
 
+export type CutPlaybackAction =
+  | { type: 'none' }
+  | { type: 'seek'; targetTime: number }
+  | { type: 'pause'; reason: 'end-of-kept' | 'all-cut' };
+
+export function resolveCutPlaybackAction(params: {
+  currentTime: number;
+  duration: number;
+  regions: AudioRegion[];
+  previewProcessed: boolean;
+  disableCutSkip: boolean;
+  isInitialPlay: boolean;
+  ended?: boolean;
+  rangeStart?: number;
+  rangeEnd?: number;
+}): CutPlaybackAction {
+  const {
+    currentTime,
+    duration,
+    regions,
+    previewProcessed,
+    disableCutSkip,
+    isInitialPlay,
+    ended = false,
+    rangeStart,
+    rangeEnd,
+  } = params;
+
+  const dur = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+  const minBound = rangeStart !== undefined && Number.isFinite(rangeStart)
+    ? Math.max(0, rangeStart)
+    : 0;
+  const maxBound = rangeEnd !== undefined && Number.isFinite(rangeEnd)
+    ? Math.min(dur, Math.max(minBound, rangeEnd))
+    : dur;
+  const atEnd =
+    ended ||
+    (Number.isFinite(maxBound) &&
+      maxBound - minBound > 0.2 &&
+      currentTime >= maxBound - 0.05);
+
+  if (!previewProcessed || disableCutSkip) {
+    if (isInitialPlay && atEnd) {
+      return { type: 'seek', targetTime: roundTime(minBound) };
+    }
+    return { type: 'none' };
+  }
+
+  const cutIntervals = mergeIntervals(
+    regions
+      .filter((r) => r.mode === 'cut')
+      .map((r) => ({
+        start: Math.max(0, r.start),
+        end: Number.isFinite(dur) ? Math.min(dur, r.end) : r.end,
+      })),
+  );
+
+  if (cutIntervals.length === 0) {
+    if (isInitialPlay && atEnd) {
+      return { type: 'seek', targetTime: roundTime(minBound) };
+    }
+    return { type: 'none' };
+  }
+
+  let firstKeptStart = roundTime(minBound);
+  for (const cut of cutIntervals) {
+    if (cut.start <= firstKeptStart + 0.15 && cut.end > firstKeptStart) {
+      firstKeptStart = roundTime(cut.end + 0.02);
+    }
+  }
+
+  if (isInitialPlay && atEnd) {
+    if (firstKeptStart < maxBound - 0.05) {
+      return { type: 'seek', targetTime: firstKeptStart };
+    }
+    return { type: 'pause', reason: 'all-cut' };
+  }
+
+  const activeCut = cutIntervals.find(
+    (c) => currentTime >= c.start - 0.005 && currentTime <= c.end + 0.005,
+  );
+  if (!activeCut) {
+    return { type: 'none' };
+  }
+
+  const nextTime = Math.min(dur, roundTime(activeCut.end + 0.02));
+  if (nextTime > currentTime + 0.01 && nextTime < maxBound - 0.05) {
+    return { type: 'seek', targetTime: nextTime };
+  }
+
+  if (isInitialPlay) {
+    if (firstKeptStart < activeCut.start - 0.05 && firstKeptStart < maxBound - 0.05) {
+      return { type: 'seek', targetTime: firstKeptStart };
+    }
+    return { type: 'pause', reason: 'all-cut' };
+  }
+
+  return { type: 'pause', reason: 'end-of-kept' };
+}
+
 export function findKeywordMatches(
   segments: TranscriptSegment[],
   query: string,
@@ -273,16 +373,30 @@ export function appendSplitSegment<
   titlePrefix = '视频',
 ): Array<T | { title: string; start: number; end: number }> {
   const safeDuration = Math.max(0.1, roundTime(duration));
-  const nextTitle = `${titlePrefix}${segments.length}`;
 
   if (segments.length === 0) {
     return [{ title: `${titlePrefix}0`, start: 0, end: safeDuration }];
   }
 
-  const lastIndex = segments.length - 1;
-  const last = segments[lastIndex];
+  // Pick a non-colliding sequential index (e.g., 视频0, 视频1 -> 视频2; 视频0, 视频2 -> 视频3)
+  let maxIndex = segments.length - 1;
+  const escapedPrefix = titlePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const titleRegex = new RegExp(`^${escapedPrefix}(\\d+)$`);
+  for (const seg of segments) {
+    const m = seg.title.trim().match(titleRegex);
+    if (m) {
+      const parsed = Number(m[1]);
+      if (Number.isFinite(parsed) && parsed > maxIndex) {
+        maxIndex = parsed;
+      }
+    }
+  }
+  const nextTitle = `${titlePrefix}${maxIndex + 1}`;
 
-  // If user already shortened the last segment's end frame, append from last.end to duration
+  const last = segments[segments.length - 1];
+
+  // Never mutate any existing segment's start/end frames.
+  // If the last segment ends before media end, seamlessly start the new segment at last.end.
   if (last.end < safeDuration - 0.15) {
     return [
       ...segments,
@@ -294,60 +408,33 @@ export function appendSplitSegment<
     ];
   }
 
-  // If playhead sits cleanly inside the last segment, split at playhead frame
-  const minSplitGap = Math.max(0.1, 2 / Math.max(1, fps));
+  // Otherwise keep all existing segments untouched and initialize the new segment
+  // at the current playhead (if strictly inside the timeline) or full range [0, duration].
+  const minTailGap = Math.max(0.1, 2 / Math.max(1, fps));
   if (
     playheadTime !== undefined &&
-    playheadTime > last.start + minSplitGap &&
-    playheadTime < last.end - minSplitGap
+    Number.isFinite(playheadTime) &&
+    playheadTime > 0.05 &&
+    playheadTime < safeDuration - minTailGap
   ) {
-    const splitFrame = timeToFrame(playheadTime, fps);
-    const splitTime = frameToTime(
-      splitFrame,
-      fps,
-      last.start + minSplitGap,
-      last.end - minSplitGap,
-    );
-    const updatedLast = { ...last, end: splitTime };
-    return [
-      ...segments.slice(0, lastIndex),
-      updatedLast,
-      {
-        title: nextTitle,
-        start: splitTime,
-        end: last.end,
-      },
-    ];
-  }
-
-  // Otherwise split the last segment at its midpoint frame
-  const startFrame = timeToFrame(last.start, fps);
-  const endFrame = timeToFrame(last.end, fps);
-  const midFrame = Math.floor((startFrame + endFrame) / 2);
-  const midTime =
-    endFrame - startFrame >= 4
-      ? frameToTime(midFrame, fps, last.start + 0.05, last.end - 0.05)
-      : roundTime((last.start + last.end) / 2);
-
-  if (last.end - midTime < 0.05 || midTime - last.start < 0.05) {
+    const startFrame = timeToFrame(playheadTime, fps);
+    const startTime = frameToTime(startFrame, fps, 0, safeDuration - minTailGap);
     return [
       ...segments,
       {
         title: nextTitle,
-        start: 0,
+        start: startTime,
         end: safeDuration,
       },
     ];
   }
 
-  const updatedLast = { ...last, end: midTime };
   return [
-    ...segments.slice(0, lastIndex),
-    updatedLast,
+    ...segments,
     {
       title: nextTitle,
-      start: midTime,
-      end: last.end,
+      start: 0,
+      end: safeDuration,
     },
   ];
 }

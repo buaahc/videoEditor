@@ -51,6 +51,12 @@ export function DropzoneView({
   const pendingCoverCount = pendingProject
     ? pendingProject.exportSegments.filter((s) => Boolean(s.coverDataUrl)).length
     : 0;
+  const pendingIsAudio = Boolean(
+    pendingProject &&
+      (pendingProject.sourceVideo.hasVideo === false ||
+        /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(pendingProject.sourceVideo.fileName || '')),
+  );
+  const pendingMediaNoun = pendingIsAudio ? '原音频' : '原视频';
   const pendingPrimaryPath = pendingProject
     ? formatProjectVideoPath(pendingProject.sourceVideo)
     : '';
@@ -123,7 +129,7 @@ export function DropzoneView({
                   <div className="space-y-2 min-w-0 flex-1">
                     <div>
                       <p className="text-sm sm:text-base font-bold text-amber-200 leading-snug">
-                        自动读取原视频失败，请手动拖入原视频文件
+                        未能自动恢复{pendingMediaNoun}，请手动拖入{pendingMediaNoun}文件
                       </p>
                       <p className="text-xs text-amber-100/85 mt-0.5 leading-relaxed">
                         {pendingVideoLoadError}
@@ -132,7 +138,7 @@ export function DropzoneView({
 
                     <div className="rounded-lg bg-[#0B0D12] border border-amber-400/55 px-3.5 py-2.5 space-y-1.5">
                       <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
-                        原视频详细路径
+                        {pendingMediaNoun}记录路径
                       </div>
                       <p
                         data-testid="saved-video-path"
@@ -160,7 +166,7 @@ export function DropzoneView({
                     </div>
 
                     <p className="text-xs text-amber-100/90 leading-relaxed">
-                      请按上方路径找到原视频并直接拖拽到此处，或点击下方「选择原视频继续编辑」；拖入后将自动恢复{' '}
+                      请按上方路径找到{pendingMediaNoun}并直接拖拽到此处，或点击下方「选择原文件继续编辑」；拖入后将自动恢复{' '}
                       <span className="font-semibold text-white">
                         {pendingProject.regions.length} 处语音处理 ·{' '}
                         {Math.max(1, pendingProject.exportSegments.length)} 个导出分段

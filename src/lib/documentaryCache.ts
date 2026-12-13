@@ -3,7 +3,9 @@ import type {
   AudioRegion,
   DocumentaryColorMode,
   DocumentaryDensity,
+  DocumentaryImageProvider,
   DocumentarySceneItem,
+  DocumentaryVoiceMode,
   ExportAspectRatio,
   ExportResult,
   SplitSegmentInput,
@@ -18,6 +20,8 @@ export interface GeneratedDocumentaryEntry {
   aspectRatio: ExportAspectRatio;
   colorMode: DocumentaryColorMode;
   density: DocumentaryDensity;
+  imageProvider: DocumentaryImageProvider;
+  voiceMode: DocumentaryVoiceMode;
   coverId?: string;
   title: string;
   generatedAt: number;
@@ -111,20 +115,24 @@ export function buildDocumentaryCacheKey(params: {
   aspectRatio: ExportAspectRatio;
   colorMode?: DocumentaryColorMode;
   density?: DocumentaryDensity;
+  imageProvider?: DocumentaryImageProvider;
+  voiceMode?: DocumentaryVoiceMode;
   coverId?: string | null;
   regions: ReadonlyArray<AudioRegion>;
 }): string {
   const startCs = Math.round(Math.max(0, params.clipStart) * 100);
   const endCs = Math.round(Math.max(0, params.clipEnd) * 100);
   const mode = params.colorMode ?? 'bw';
-  const density = params.density ?? 'economy';
+  const density = params.density ?? 'detailed';
+  const provider = params.imageProvider ?? 'gemini';
+  const voice = params.voiceMode ?? 'original';
   const coverKey = params.coverId ? params.coverId : 'nocover';
   const regionsFp = buildDocumentaryRegionsFingerprint(
     params.regions,
     params.clipStart,
     params.clipEnd,
   );
-  return `${startCs}-${endCs}|${params.aspectRatio}|${mode}|${density}|${coverKey}|${regionsFp}`;
+  return `${startCs}-${endCs}|${params.aspectRatio}|${mode}|${density}|${provider}|${voice}|${coverKey}|${regionsFp}`;
 }
 
 export function findGeneratedDocumentaryForRange(
@@ -136,6 +144,8 @@ export function findGeneratedDocumentaryForRange(
     aspectRatio: ExportAspectRatio;
     colorMode?: DocumentaryColorMode;
     density?: DocumentaryDensity;
+    imageProvider?: DocumentaryImageProvider;
+    voiceMode?: DocumentaryVoiceMode;
     coverId?: string | null;
     regions: ReadonlyArray<AudioRegion>;
   },
@@ -161,6 +171,8 @@ export function findGeneratedDocumentaryForRange(
     aspectRatio: params.aspectRatio,
     colorMode: params.colorMode,
     density: params.density,
+    imageProvider: params.imageProvider,
+    voiceMode: params.voiceMode,
     coverId: params.coverId,
     regions: params.regions,
   });
@@ -177,6 +189,8 @@ export function upsertGeneratedDocumentaryEntry(
     aspectRatio: ExportAspectRatio;
     colorMode?: DocumentaryColorMode;
     density?: DocumentaryDensity;
+    imageProvider?: DocumentaryImageProvider;
+    voiceMode?: DocumentaryVoiceMode;
     coverId?: string | null;
     regions: ReadonlyArray<AudioRegion>;
     title: string;
@@ -194,7 +208,9 @@ export function upsertGeneratedDocumentaryEntry(
     params.mediaDuration,
   );
   const resolvedColorMode = params.colorMode ?? 'bw';
-  const resolvedDensity = params.density ?? 'economy';
+  const resolvedDensity = params.density ?? 'detailed';
+  const resolvedImageProvider = params.imageProvider ?? 'gemini';
+  const resolvedVoiceMode = params.voiceMode ?? 'original';
   const resolvedCoverId = params.coverId || undefined;
   const cacheKey = buildDocumentaryCacheKey({
     clipStart: normalized.start,
@@ -202,6 +218,8 @@ export function upsertGeneratedDocumentaryEntry(
     aspectRatio: params.aspectRatio,
     colorMode: resolvedColorMode,
     density: resolvedDensity,
+    imageProvider: resolvedImageProvider,
+    voiceMode: resolvedVoiceMode,
     coverId: resolvedCoverId,
     regions: params.regions,
   });
@@ -213,6 +231,8 @@ export function upsertGeneratedDocumentaryEntry(
     aspectRatio: params.aspectRatio,
     colorMode: resolvedColorMode,
     density: resolvedDensity,
+    imageProvider: resolvedImageProvider,
+    voiceMode: resolvedVoiceMode,
     coverId: resolvedCoverId,
     title: params.title,
     generatedAt: params.generatedAt ?? Date.now(),

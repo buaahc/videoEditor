@@ -1,9 +1,17 @@
 import { clampRegion, roundTime } from './timelineMath.ts';
+import {
+  createDefaultSelectionSlots,
+  MAX_SELECTION_SLOTS,
+  type RangeSelectionSlot,
+  type SelectionSlotTab,
+} from './selectionSlots.ts';
+import { sanitizeStoredVideoIntro } from './videoIntro.ts';
 import type {
   AspectFitMode,
   AudioRegion,
   EditMode,
   ExportAspectRatio,
+  SegmentVideoIntro,
   SplitSegmentInput,
   TranscriptSegment,
   VideoProbeInfo,
@@ -57,6 +65,7 @@ export interface ProjectExportSegmentRecord {
   coverName?: string;
   coverMimeType?: string;
   coverDataUrl?: string;
+  videoIntro?: SegmentVideoIntro;
 }
 
 export interface VoiceBlurProjectFile {
@@ -69,6 +78,9 @@ export interface VoiceBlurProjectFile {
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
   exportSegments: ProjectExportSegmentRecord[];
+  exportSlots?: RangeSelectionSlot[];
+  processSlots?: RangeSelectionSlot[];
+  activeSlotTab?: SelectionSlotTab;
 }
 
 export interface SerializeProjectInput {
@@ -78,6 +90,9 @@ export interface SerializeProjectInput {
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
   exportSegments: SplitSegmentInput[];
+  exportSlots?: RangeSelectionSlot[];
+  processSlots?: RangeSelectionSlot[];
+  activeSlotTab?: SelectionSlotTab;
   savedAt?: string;
 }
 
@@ -223,6 +238,26 @@ export function formatProjectVideoPath(meta: ProjectSourceVideoMeta): string {
   return meta.fileName || '未知视频文件';
 }
 
+function serializeSelectionSlots(
+  slots: ReadonlyArray<RangeSelectionSlot>,
+): RangeSelectionSlot[] {
+  return slots.slice(0, MAX_SELECTION_SLOTS).map((slot, idx) => ({
+    id: slot.id || `slot-${idx + 1}`,
+    name: slot.name ?? `选段${idx + 1}`,
+    locked: Boolean(slot.locked),
+    start:
+      slot.start !== null && Number.isFinite(slot.start)
+        ? Math.max(0, roundTime(slot.start))
+        : null,
+    end:
+      slot.end !== null && Number.isFinite(slot.end)
+        ? Math.max(0, roundTime(slot.end))
+        : null,
+    targetExportSegmentId: slot.targetExportSegmentId ?? null,
+    linkedRegionId: slot.linkedRegionId ?? null,
+  }));
+}
+
 export function serializeProjectFile(input: SerializeProjectInput): VoiceBlurProjectFile {
   const resolvedLocalPath =
     (input.probe.localPath || '').trim() || input.probe.fileName;
@@ -261,15 +296,28 @@ export function serializeProjectFile(input: SerializeProjectInput): VoiceBlurPro
     })),
     aspectRatio: input.aspectRatio,
     aspectFit: input.aspectFit,
-    exportSegments: input.exportSegments.map((s) => ({
-      id: s.id,
-      title: s.title,
-      start: roundTime(s.start),
-      end: roundTime(s.end),
-      ...(s.coverName ? { coverName: s.coverName } : {}),
-      ...(s.coverMimeType ? { coverMimeType: s.coverMimeType } : {}),
-      ...(s.coverDataUrl ? { coverDataUrl: s.coverDataUrl } : {}),
-    })),
+    exportSegments: input.exportSegments.map((s) => {
+      const cleanIntro = sanitizeStoredVideoIntro(s.videoIntro);
+      return {
+        id: s.id,
+        title: s.title,
+        start: roundTime(s.start),
+        end: roundTime(s.end),
+        ...(s.coverName ? { coverName: s.coverName } : {}),
+        ...(s.coverMimeType ? { coverMimeType: s.coverMimeType } : {}),
+        ...(s.coverDataUrl ? { coverDataUrl: s.coverDataUrl } : {}),
+        ...(cleanIntro ? { videoIntro: cleanIntro } : {}),
+      };
+    }),
+    ...(Array.isArray(input.exportSlots)
+      ? { exportSlots: serializeSelectionSlots(input.exportSlots) }
+      : {}),
+    ...(Array.isArray(input.processSlots)
+      ? { processSlots: serializeSelectionSlots(input.processSlots) }
+      : {}),
+    ...(input.activeSlotTab === 'export' || input.activeSlotTab === 'process'
+      ? { activeSlotTab: input.activeSlotTab }
+      : {}),
   };
 }
 
@@ -376,6 +424,7 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
     const start = Number(item.start);
     const end = Number(item.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const cleanIntro = sanitizeStoredVideoIntro(item.videoIntro);
     exportSegments.push({
       id: typeof item.id === 'string' && item.id ? item.id : `seg-import-${i}`,
       title: typeof item.title === 'string' && item.title.trim() ? item.title : `视频${i}`,
@@ -391,8 +440,71 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
       item.coverDataUrl.startsWith('data:image/')
         ? { coverDataUrl: item.coverDataUrl }
         : {}),
+      ...(cleanIntro ? { videoIntro: cleanIntro } : {}),
     });
   }
+
+  const parseSlotArray = (
+    raw: unknown,
+    idPrefix: string,
+  ): RangeSelectionSlot[] | undefined => {
+    if (!Array.isArray(raw)) return undefined;
+    const seenIds = new Set<string>();
+    const result: RangeSelectionSlot[] = [];
+    for (let i = 0; i < raw.length && result.length < MAX_SELECTION_SLOTS; i++) {
+      const item = raw[i] as Record<string, unknown>;
+      if (!item || typeof item !== 'object') continue;
+      let id =
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : `${idPrefix}-${i + 1}`;
+      if (seenIds.has(id)) {
+        id = `${idPrefix}-${i + 1}-${result.length}`;
+      }
+      seenIds.add(id);
+
+      const startVal =
+        item.start === null || item.start === undefined || item.start === ''
+          ? null
+          : Number(item.start);
+      const endVal =
+        item.end === null || item.end === undefined || item.end === ''
+          ? null
+          : Number(item.end);
+
+      result.push({
+        id,
+        name:
+          typeof item.name === 'string' ? item.name : `选段${result.length + 1}`,
+        locked: item.locked === true,
+        start:
+          startVal !== null && Number.isFinite(startVal)
+            ? Math.max(0, roundTime(startVal))
+            : null,
+        end:
+          endVal !== null && Number.isFinite(endVal)
+            ? Math.max(0, roundTime(endVal))
+            : null,
+        targetExportSegmentId:
+          typeof item.targetExportSegmentId === 'string' &&
+          item.targetExportSegmentId.trim()
+            ? item.targetExportSegmentId.trim()
+            : null,
+        linkedRegionId:
+          typeof item.linkedRegionId === 'string' && item.linkedRegionId.trim()
+            ? item.linkedRegionId.trim()
+            : null,
+      });
+    }
+    return result;
+  };
+
+  const parsedExportSlots = parseSlotArray(obj.exportSlots, 'export');
+  const parsedProcessSlots = parseSlotArray(obj.processSlots, 'process');
+  const activeSlotTab: SelectionSlotTab | undefined =
+    obj.activeSlotTab === 'export' || obj.activeSlotTab === 'process'
+      ? obj.activeSlotTab
+      : undefined;
 
   return {
     format: PROJECT_FORMAT_ID,
@@ -404,6 +516,9 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
     aspectRatio,
     aspectFit,
     exportSegments,
+    ...(parsedExportSlots !== undefined ? { exportSlots: parsedExportSlots } : {}),
+    ...(parsedProcessSlots !== undefined ? { processSlots: parsedProcessSlots } : {}),
+    ...(activeSlotTab !== undefined ? { activeSlotTab } : {}),
   };
 }
 
@@ -411,9 +526,67 @@ export interface ReconciledProjectState {
   regions: AudioRegion[];
   transcript: TranscriptSegment[];
   exportSegments: SplitSegmentInput[];
+  exportSlots: RangeSelectionSlot[];
+  processSlots: RangeSelectionSlot[];
+  activeSlotTab: SelectionSlotTab;
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
   durationMismatch: boolean;
+}
+
+function reconcileSavedSlots(
+  savedSlots: ReadonlyArray<RangeSelectionSlot>,
+  safeDuration: number,
+  validSegmentIds: ReadonlySet<string>,
+  validRegionIds: ReadonlySet<string>,
+  fallbackPrefix: string,
+): RangeSelectionSlot[] {
+  const reconciled = savedSlots.slice(0, MAX_SELECTION_SLOTS).map((slot, idx) => {
+    let start = slot.start;
+    let end = slot.end;
+
+    if (start !== null && end !== null) {
+      if (start >= safeDuration - 0.05) {
+        start = null;
+        end = null;
+      } else if (end > start + 0.01) {
+        const clamped = clampRegion(start, Math.min(end, safeDuration), safeDuration, 0.05);
+        start = clamped.start;
+        end = clamped.end;
+      } else {
+        start = Math.max(0, Math.min(safeDuration, roundTime(start)));
+        end = Math.max(0, Math.min(safeDuration, roundTime(end)));
+      }
+    } else {
+      if (start !== null) {
+        start = Math.max(0, Math.min(safeDuration, roundTime(start)));
+      }
+      if (end !== null) {
+        end = Math.max(0, Math.min(safeDuration, roundTime(end)));
+      }
+    }
+
+    return {
+      id: slot.id || `${fallbackPrefix}-${idx + 1}`,
+      name: slot.name ?? `选段${idx + 1}`,
+      locked: Boolean(slot.locked),
+      start,
+      end,
+      targetExportSegmentId:
+        slot.targetExportSegmentId && validSegmentIds.has(slot.targetExportSegmentId)
+          ? slot.targetExportSegmentId
+          : null,
+      linkedRegionId:
+        slot.linkedRegionId && validRegionIds.has(slot.linkedRegionId)
+          ? slot.linkedRegionId
+          : null,
+    };
+  });
+
+  if (reconciled.length === 0) {
+    return createDefaultSelectionSlots(2, fallbackPrefix);
+  }
+  return reconciled;
 }
 
 export function reconcileProjectForDuration(
@@ -459,6 +632,7 @@ export function reconcileProjectForDuration(
         coverMimeType: s.coverMimeType,
         coverDataUrl: s.coverDataUrl,
         coverPreviewUrl: s.coverDataUrl,
+        ...(s.videoIntro ? { videoIntro: s.videoIntro } : {}),
       };
     });
 
@@ -474,10 +648,89 @@ export function reconcileProjectForDuration(
           },
         ];
 
+  const validSegmentIds = new Set(exportSegments.map((s) => s.id));
+  const validRegionIds = new Set(regions.map((r) => r.id));
+
+  let exportSlots: RangeSelectionSlot[];
+  if (Array.isArray(project.exportSlots) && project.exportSlots.length > 0) {
+    exportSlots = reconcileSavedSlots(
+      project.exportSlots,
+      safeDuration,
+      validSegmentIds,
+      validRegionIds,
+      'export',
+    );
+  } else if (validSegments.length > 0) {
+    // Legacy .vbproj fallback: recover export selection slots from saved exportSegments
+    exportSlots = validSegments.slice(0, MAX_SELECTION_SLOTS).map((seg, idx) => ({
+      id: `export-${idx + 1}`,
+      name: seg.title?.trim() || `选段${idx + 1}`,
+      locked: false,
+      start: seg.start,
+      end: seg.end,
+      targetExportSegmentId: seg.id,
+      linkedRegionId: null,
+    }));
+    if (exportSlots.length === 1) {
+      exportSlots.push({
+        id: 'export-2',
+        name: '选段2',
+        locked: false,
+        start: null,
+        end: null,
+        targetExportSegmentId: null,
+        linkedRegionId: null,
+      });
+    }
+  } else {
+    exportSlots = createDefaultSelectionSlots(2, 'export');
+  }
+
+  let processSlots: RangeSelectionSlot[];
+  if (Array.isArray(project.processSlots) && project.processSlots.length > 0) {
+    processSlots = reconcileSavedSlots(
+      project.processSlots,
+      safeDuration,
+      validSegmentIds,
+      validRegionIds,
+      'process',
+    );
+  } else if (regions.length > 0) {
+    // Legacy .vbproj fallback: recover blur/cut selection slots from saved regions
+    processSlots = regions.slice(0, MAX_SELECTION_SLOTS).map((reg, idx) => ({
+      id: `process-${idx + 1}`,
+      name: reg.label?.trim() || `选段${idx + 1}`,
+      locked: false,
+      start: reg.start,
+      end: reg.end,
+      targetExportSegmentId: null,
+      linkedRegionId: reg.id,
+    }));
+    if (processSlots.length === 1) {
+      processSlots.push({
+        id: 'process-2',
+        name: '选段2',
+        locked: false,
+        start: null,
+        end: null,
+        targetExportSegmentId: null,
+        linkedRegionId: null,
+      });
+    }
+  } else {
+    processSlots = createDefaultSelectionSlots(2, 'process');
+  }
+
+  const activeSlotTab: SelectionSlotTab =
+    project.activeSlotTab === 'process' ? 'process' : 'export';
+
   return {
     regions,
     transcript,
     exportSegments,
+    exportSlots,
+    processSlots,
+    activeSlotTab,
     aspectRatio: project.aspectRatio,
     aspectFit: project.aspectFit,
     durationMismatch,

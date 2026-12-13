@@ -175,4 +175,195 @@ test('reconcileProjectForDuration clamps intervals safely when target video dura
   assert.equal(reconciled.regions[0].end, 5);
   assert.equal(reconciled.exportSegments.length, 2);
   assert.equal(reconciled.exportSegments[1].end, 8);
+  // Legacy project (no exportSlots/processSlots) reconstructs them from segments & regions
+  assert.equal(reconciled.exportSlots.length, 2);
+  assert.equal(reconciled.exportSlots[0].start, 0);
+  assert.equal(reconciled.exportSlots[0].end, 6);
+  assert.equal(reconciled.exportSlots[0].targetExportSegmentId, 's0');
+  assert.equal(reconciled.exportSlots[1].start, 6);
+  assert.equal(reconciled.exportSlots[1].end, 8);
+  assert.equal(reconciled.processSlots.length, 2);
+  assert.equal(reconciled.processSlots[0].name, 'A');
+  assert.equal(reconciled.processSlots[0].start, 2);
+  assert.equal(reconciled.processSlots[0].end, 5);
+  assert.equal(reconciled.processSlots[0].linkedRegionId, 'r1');
+  assert.equal(reconciled.processSlots[1].start, null);
+  assert.equal(reconciled.processSlots[1].end, null);
 });
+
+test('exportSlots, processSlots, and activeSlotTab survive encode/decode and reconcile cleanly', () => {
+  const project = serializeProjectFile({
+    probe: SAMPLE_PROBE,
+    regions: [
+      { id: 'r1', start: 2.1, end: 3.4, mode: 'cut', label: '剪除段1', intensity: 0.85, fadeMs: 25 },
+      { id: 'r2', start: 7.5, end: 8.8, mode: 'muffle', label: '模糊段2', intensity: 0.9, fadeMs: 25 },
+    ],
+    transcript: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    exportSegments: [
+      { id: 'seg-0', title: '视频0', start: 0, end: 12 },
+    ],
+    exportSlots: [
+      {
+        id: 'export-1',
+        name: '开场精华',
+        locked: true,
+        start: 1.25,
+        end: 5.5,
+        targetExportSegmentId: 'seg-0',
+        linkedRegionId: null,
+      },
+      {
+        id: 'export-2',
+        name: '未完成选段',
+        locked: false,
+        start: 6.0,
+        end: null,
+        targetExportSegmentId: null,
+        linkedRegionId: null,
+      },
+      {
+        id: 'export-3',
+        name: '空选段3',
+        locked: false,
+        start: null,
+        end: null,
+        targetExportSegmentId: 'non-existent-seg',
+        linkedRegionId: null,
+      },
+    ],
+    processSlots: [
+      {
+        id: 'process-1',
+        name: '剪除段1',
+        locked: true,
+        start: 2.1,
+        end: 3.4,
+        targetExportSegmentId: null,
+        linkedRegionId: 'r1',
+      },
+      {
+        id: 'process-2',
+        name: '模糊段2',
+        locked: false,
+        start: 7.5,
+        end: 8.8,
+        targetExportSegmentId: null,
+        linkedRegionId: 'r2',
+      },
+      {
+        id: 'process-3',
+        name: '待标记区间',
+        locked: false,
+        start: 9.2,
+        end: 10.4,
+        targetExportSegmentId: null,
+        linkedRegionId: 'missing-region',
+      },
+    ],
+    activeSlotTab: 'process',
+  });
+
+  const decoded = decodeProjectFile(encodeProjectFile(project));
+  assert.equal(decoded.activeSlotTab, 'process');
+  assert.equal(decoded.exportSlots?.length, 3);
+  assert.equal(decoded.processSlots?.length, 3);
+
+  const reconciled = reconcileProjectForDuration(decoded, 12);
+  assert.equal(reconciled.activeSlotTab, 'process');
+  assert.equal(reconciled.exportSlots.length, 3);
+  assert.equal(reconciled.exportSlots[0].name, '开场精华');
+  assert.equal(reconciled.exportSlots[0].locked, true);
+  assert.equal(reconciled.exportSlots[0].start, 1.25);
+  assert.equal(reconciled.exportSlots[0].end, 5.5);
+  assert.equal(reconciled.exportSlots[0].targetExportSegmentId, 'seg-0');
+  assert.equal(reconciled.exportSlots[1].start, 6);
+  assert.equal(reconciled.exportSlots[1].end, null);
+  assert.equal(reconciled.exportSlots[2].targetExportSegmentId, null);
+
+  assert.equal(reconciled.processSlots.length, 3);
+  assert.equal(reconciled.processSlots[0].locked, true);
+  assert.equal(reconciled.processSlots[0].linkedRegionId, 'r1');
+  assert.equal(reconciled.processSlots[1].linkedRegionId, 'r2');
+  assert.equal(reconciled.processSlots[2].start, 9.2);
+  assert.equal(reconciled.processSlots[2].end, 10.4);
+  assert.equal(reconciled.processSlots[2].linkedRegionId, null);
+});
+
+test('legacy .vbproj without exportSlots/processSlots reconstructs all 4 regions into processSlots', () => {
+  const legacyProject = serializeProjectFile({
+    probe: { ...SAMPLE_PROBE, duration: 561 },
+    regions: [
+      { id: 'r1', start: 140.39, end: 147.25, mode: 'cut', label: '选段1', intensity: 0.85, fadeMs: 25 },
+      { id: 'r2', start: 484.42, end: 484.83, mode: 'muffle', label: '选段2', intensity: 0.85, fadeMs: 25 },
+      { id: 'r3', start: 500.1, end: 502.4, mode: 'muffle', label: '选段3', intensity: 0.85, fadeMs: 25 },
+      { id: 'r4', start: 510.0, end: 515.5, mode: 'cut', label: '选段4', intensity: 0.85, fadeMs: 25 },
+    ],
+    transcript: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    exportSegments: [{ id: 'seg-0', title: '视频0', start: 0, end: 561 }],
+  });
+
+  const decoded = decodeProjectFile(encodeProjectFile(legacyProject));
+  assert.equal(decoded.exportSlots, undefined);
+  assert.equal(decoded.processSlots, undefined);
+
+  const reconciled = reconcileProjectForDuration(decoded, 561);
+  assert.equal(reconciled.processSlots.length, 4);
+  assert.equal(reconciled.processSlots[0].name, '选段1');
+  assert.equal(reconciled.processSlots[0].start, 140.39);
+  assert.equal(reconciled.processSlots[0].end, 147.25);
+  assert.equal(reconciled.processSlots[0].linkedRegionId, 'r1');
+  assert.equal(reconciled.processSlots[1].name, '选段2');
+  assert.equal(reconciled.processSlots[1].start, 484.42);
+  assert.equal(reconciled.processSlots[1].end, 484.83);
+  assert.equal(reconciled.processSlots[1].linkedRegionId, 'r2');
+  assert.equal(reconciled.processSlots[3].linkedRegionId, 'r4');
+
+  assert.equal(reconciled.exportSlots.length, 2);
+  assert.equal(reconciled.exportSlots[0].name, '视频0');
+  assert.equal(reconciled.exportSlots[0].start, 0);
+  assert.equal(reconciled.exportSlots[0].end, 561);
+  assert.equal(reconciled.exportSlots[0].targetExportSegmentId, 'seg-0');
+  assert.equal(reconciled.exportSlots[1].start, null);
+});
+
+test('segment videoIntro survives .vbproj encode/decode and duration reconciliation', () => {
+  const project = serializeProjectFile({
+    probe: SAMPLE_PROBE,
+    regions: [],
+    transcript: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    exportSegments: [
+      {
+        id: 'seg-0',
+        title: '视频0',
+        start: 0,
+        end: 6,
+        videoIntro: {
+          title: '沉默档案里的清醒分寸',
+          hook: '当所有人都匆忙离去，为什么有人却愿意多留十分钟？',
+          body: '第一段交代事实背景。\n\n第二段给出克制理性的思考。',
+          takeaway: '真实的力量，往往藏在冷静与守诺之中。',
+          topics: ['历史档案', '理性观察'],
+          generatedAt: '2026-12-12T00:00:00.000Z',
+        },
+      },
+    ],
+  });
+
+  const decoded = decodeProjectFile(encodeProjectFile(project));
+  assert.equal(decoded.exportSegments[0].videoIntro?.title, '沉默档案里的清醒分寸');
+  assert.deepEqual(decoded.exportSegments[0].videoIntro?.topics, ['历史档案', '理性观察']);
+
+  const reconciled = reconcileProjectForDuration(decoded, 12);
+  assert.equal(reconciled.exportSegments[0].videoIntro?.hook, '当所有人都匆忙离去，为什么有人却愿意多留十分钟？');
+  assert.equal(
+    reconciled.exportSegments[0].videoIntro?.body,
+    '第一段交代事实背景。\n\n第二段给出克制理性的思考。',
+  );
+});
+

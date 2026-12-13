@@ -4,6 +4,7 @@ import {
   Clapperboard,
   Download,
   Film,
+  Image as ImageIcon,
   Loader2,
   Music,
   RotateCcw,
@@ -14,12 +15,16 @@ import {
   DEFAULT_MEDIA_CHUNK_BYTES,
   extractExportIdFromUrl,
 } from '../lib/mediaRange.ts';
+import { summarizeHybridRouting } from '../lib/documentaryPlanner.ts';
+import { getDocumentaryVoiceMeta, isAiVoiceMode } from '../lib/voiceover.ts';
 import type {
   AspectFitMode,
   BatchExportItemResult,
   DocumentaryColorMode,
   DocumentaryJobStatusResponse,
+  DocumentaryVoiceMode,
   ExportAspectRatio,
+  ExportJobStatusResponse,
   ExportResult,
   SplitSegmentInput,
 } from '../lib/types.ts';
@@ -44,7 +49,9 @@ interface ExportModalProps {
   aspectRatio: ExportAspectRatio;
   aspectFit: AspectFitMode;
   documentaryColorMode?: DocumentaryColorMode;
+  documentaryVoiceMode?: DocumentaryVoiceMode;
   isExporting: boolean;
+  exportProgress?: ExportJobStatusResponse | null;
   aiProgress?: DocumentaryJobStatusResponse | null;
   docGenerationCount?: number;
   isCachedDocumentaryResult?: boolean;
@@ -54,6 +61,7 @@ interface ExportModalProps {
   onClose: () => void;
   onRetryExport: () => void;
   onRegenerateDocumentary?: () => void;
+  onCancelExport?: () => void;
   onCancelAiExport?: () => void;
 }
 
@@ -198,7 +206,9 @@ export function ExportModal({
   aspectRatio,
   aspectFit,
   documentaryColorMode = 'bw',
+  documentaryVoiceMode = 'original',
   isExporting,
+  exportProgress = null,
   aiProgress = null,
   docGenerationCount = 1,
   isCachedDocumentaryResult = false,
@@ -208,6 +218,7 @@ export function ExportModal({
   onClose,
   onRetryExport,
   onRegenerateDocumentary,
+  onCancelExport,
   onCancelAiExport,
 }: ExportModalProps) {
   // Single download state
@@ -427,7 +438,10 @@ export function ExportModal({
                     {DOCUMENTARY_COLOR_OPTIONS.find(
                       (o) => o.value === (aiProgress.colorMode || documentaryColorMode),
                     )?.label || '黑白纪实'}
-                    纪录片 · 原声 100% 保留（含已设模糊/剪除）
+                    纪录片 ·{' '}
+                    {isAiVoiceMode(aiProgress.voiceMode || documentaryVoiceMode)
+                      ? `${getDocumentaryVoiceMeta(aiProgress.voiceMode || documentaryVoiceMode).label}配音`
+                      : '原声 100% 保留（含已设模糊/剪除）'}
                   </span>
                   <span className="font-mono tabular-nums">
                     时长 {formatTimecode(aiProgress.duration)}
@@ -438,33 +452,55 @@ export function ExportModal({
                 </div>
               </div>
 
-              {aiProgress.storyboard.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[#94A3B8]">
-                    AI 纪录片分镜规划（共 {aiProgress.storyboard.length} 幕）
-                  </div>
-                  <div className="max-h-[210px] overflow-y-auto pr-1 space-y-1.5">
-                    {aiProgress.storyboard.map((scene) => (
-                      <div
-                        key={scene.id}
-                        className="rounded-md border border-[#232A36] bg-[#10131A] px-3 py-2 flex items-start justify-between gap-3 text-[11px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[#E2E8F0] font-medium">
-                            #{scene.index + 1} · {scene.narrationSummary}
+              {aiProgress.storyboard.length > 0 && (() => {
+                const hybridSummary = summarizeHybridRouting(aiProgress.storyboard);
+                const hasHybridSplit =
+                  hybridSummary.geminiCount + hybridSummary.localCount > 0;
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#94A3B8]">
+                      <span>AI 纪录片分镜规划（共 {aiProgress.storyboard.length} 幕）</span>
+                      {hasHybridSplit && (
+                        <span className="text-[10px] text-emerald-300/90 font-normal">
+                          Gemini 人物 {hybridSummary.geminiCount} 幕 · 本地空镜 {hybridSummary.localCount} 幕
+                        </span>
+                      )}
+                    </div>
+                    <div className="max-h-[210px] overflow-y-auto pr-1 space-y-1.5">
+                      {aiProgress.storyboard.map((scene) => (
+                        <div
+                          key={scene.id}
+                          className="rounded-md border border-[#232A36] bg-[#10131A] px-3 py-2 flex items-start justify-between gap-3 text-[11px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 text-[#E2E8F0] font-medium flex-wrap">
+                              <span>
+                                #{scene.index + 1} · {scene.narrationSummary}
+                              </span>
+                              {scene.routeProvider === 'gemini' && (
+                                <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[9px] text-sky-300 font-normal shrink-0">
+                                  Gemini 人物
+                                </span>
+                              )}
+                              {scene.routeProvider === 'local_sd' && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[9px] text-emerald-300 font-normal shrink-0">
+                                  本地空镜
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-[#7D899D] truncate mt-0.5">
+                              {scene.visualPrompt}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-[#7D899D] truncate mt-0.5">
-                            {scene.visualPrompt}
+                          <div className="font-mono tabular-nums text-[10px] text-emerald-300 shrink-0">
+                            {formatTimecode(scene.start)} - {formatTimecode(scene.end)}
                           </div>
                         </div>
-                        <div className="font-mono tabular-nums text-[10px] text-emerald-300 shrink-0">
-                          {formatTimecode(scene.start)} - {formatTimecode(scene.end)}
-                        </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {onCancelAiExport && (
                 <div className="flex justify-end">
@@ -481,22 +517,71 @@ export function ExportModal({
           )}
 
           {isExporting && !aiProgress && (
-            <div className="py-12 flex flex-col items-center text-center">
-              <Loader2 className="w-8 h-8 text-sky-400 animate-spin mb-4" aria-hidden="true" />
-              <p className="text-sm font-medium text-[#F1F5F9] mb-1">
-                {isMulti
-                  ? `正在分割并生成 ${exportSegments.length} 个${mediaUnit}…`
-                  : `正在处理${mediaUnit}并完整封装输出…`}
-              </p>
-              <p className="text-xs text-[#8894A8]">
-                {effectiveAudioOnly
-                  ? '正在同步应用语音模糊/剪除并输出 MP3 音频，请稍候'
-                  : `正在同步应用语音模糊/剪除、统一比例（${ratioLabel}${
-                      aspectRatio !== 'original'
-                        ? ` · ${aspectFit === 'contain' ? '黑边保留' : '裁剪铺满'}`
-                        : ''
-                    }）与分段封面，请稍候`}
-              </p>
+            <div className="space-y-4 py-4" data-testid="regular-export-progress">
+              <div className="rounded-lg border border-sky-500/35 bg-[#101622] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" aria-hidden="true" />
+                    <span className="text-xs font-medium text-sky-100 truncate">
+                      {exportProgress?.stage ||
+                        (isAiVoiceMode(documentaryVoiceMode)
+                          ? isMulti
+                            ? `正在用「${getDocumentaryVoiceMeta(documentaryVoiceMode).label}」生成 ${exportSegments.length} 个 AI 配音视频（不生图）…`
+                            : `正在用「${getDocumentaryVoiceMeta(documentaryVoiceMode).label}」合成 AI 配音并封装 MP4（不生图）…`
+                          : isMulti
+                            ? `正在分割并生成 ${exportSegments.length} 个${mediaUnit}…`
+                            : `正在处理${mediaUnit}并完整封装输出…`)}
+                    </span>
+                  </div>
+                  <span
+                    data-testid="regular-export-progress-pct"
+                    className="font-mono tabular-nums text-xs font-semibold text-sky-300 shrink-0"
+                  >
+                    {exportProgress ? `${exportProgress.progressPct}%` : '准备中…'}
+                  </span>
+                </div>
+
+                <div className="h-2 w-full rounded-full bg-[#192334] overflow-hidden">
+                  <div
+                    style={{
+                      width: `${Math.max(3, Math.min(100, exportProgress?.progressPct ?? 5))}%`,
+                    }}
+                    className="h-full bg-sky-400 transition-[width] duration-300"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8894A8]">
+                  <span>
+                    {isAiVoiceMode(documentaryVoiceMode)
+                      ? '正在提取选段文稿、合成 AI 旁白并配对静态封面/原画面'
+                      : effectiveAudioOnly
+                        ? '正在同步应用语音模糊/剪除并输出 MP3 音频'
+                        : `统一比例：${ratioLabel}${
+                            aspectRatio !== 'original'
+                              ? ` · ${aspectFit === 'contain' ? '黑边保留' : '裁剪铺满'}`
+                              : ''
+                          }`}
+                  </span>
+                  {exportProgress && exportProgress.totalItems > 1 && (
+                    <span className="font-mono tabular-nums text-sky-300/90">
+                      已完成 {exportProgress.completedItems} / {exportProgress.totalItems} 个
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {onCancelExport && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    data-testid="cancel-regular-export-btn"
+                    onClick={onCancelExport}
+                    className="px-3.5 py-1.5 rounded-lg border border-[#2B3240] text-xs font-medium text-[#CBD5E1] hover:bg-[#1E232E] cursor-pointer"
+                  >
+                    取消导出
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -593,8 +678,20 @@ export function ExportModal({
                         key={scene.id}
                         className="flex items-center justify-between gap-2 text-[11px] py-1 border-b border-white/[0.04] last:border-b-0"
                       >
-                        <span className="text-[#CBD5E1] truncate">
-                          #{scene.index + 1} {scene.narrationSummary}
+                        <span className="text-[#CBD5E1] truncate flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">
+                            #{scene.index + 1} {scene.narrationSummary}
+                          </span>
+                          {scene.routeProvider === 'gemini' && (
+                            <span className="px-1 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[9px] text-sky-300 shrink-0">
+                              Gemini 人物
+                            </span>
+                          )}
+                          {scene.routeProvider === 'local_sd' && (
+                            <span className="px-1 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[9px] text-emerald-300 shrink-0">
+                              本地空镜
+                            </span>
+                          )}
                         </span>
                         <span className="font-mono tabular-nums text-[10px] text-[#7D899D] shrink-0">
                           {formatTimecode(scene.start)} - {formatTimecode(scene.end)}
@@ -622,6 +719,20 @@ export function ExportModal({
                 >
                   关闭
                 </button>
+
+                {exportResult.coverPreviewUrl && (
+                  <a
+                    href={`${exportResult.coverPreviewUrl}?download=1&name=${encodeURIComponent(
+                      exportResult.fileName.replace(/\.[^.]+$/, '_封面.png'),
+                    )}`}
+                    download={exportResult.fileName.replace(/\.[^.]+$/, '_封面.png')}
+                    data-testid="download-single-cover-btn"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-emerald-500/45 bg-emerald-500/10 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                    保存封面图
+                  </a>
+                )}
 
                 {isDocumentaryExport && onRegenerateDocumentary && (
                   <button
@@ -736,30 +847,44 @@ export function ExportModal({
                         </div>
                       </div>
 
-                      {cachedUrl ? (
-                        <a
-                          href={cachedUrl}
-                          download={item.fileName}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          保存 ({formatBytes(item.fileSize)})
-                        </a>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isBusy || isDownloadingAll}
-                          onClick={() => void handleSaveBatchItem(item)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1D2432] border border-sky-500/40 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                        >
-                          {isBusy ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {item.coverPreviewUrl && (
+                          <a
+                            href={`${item.coverPreviewUrl}?download=1&name=${encodeURIComponent(
+                              item.fileName.replace(/\.[^.]+$/, '_封面.png'),
+                            )}`}
+                            download={item.fileName.replace(/\.[^.]+$/, '_封面.png')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 whitespace-nowrap"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                            封面图
+                          </a>
+                        )}
+                        {cachedUrl ? (
+                          <a
+                            href={cachedUrl}
+                            download={item.fileName}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 whitespace-nowrap"
+                          >
                             <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          下载保存
-                        </button>
-                      )}
+                            保存 ({formatBytes(item.fileSize)})
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy || isDownloadingAll}
+                            onClick={() => void handleSaveBatchItem(item)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1D2432] border border-sky-500/40 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            下载保存
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}

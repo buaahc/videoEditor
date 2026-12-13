@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFfmpegArgs, buildSegmentProcessedAudioArgs } from './ffmpegBuilder.ts';
+import { buildFfmpegArgs, buildSegmentProcessedAudioArgs, COVER_AI_OPENING_HOLD_SECONDS } from './ffmpegBuilder.ts';
 import type { AudioRegion } from './types.ts';
 
 test('buildFfmpegArgs performs pure stream copy when no edits exist', () => {
@@ -262,4 +262,179 @@ test('buildSegmentProcessedAudioArgs extracts subclip audio while preserving muf
   assert.match(plan.args[fcIdx + 1], /atrim=start=0\.000:end=40\.000/);
   assert.match(plan.args[fcIdx + 1], /atrim=start=60\.000:end=360\.000/);
 });
+
+test('buildFfmpegArgs pairs static cover with AI replacement voiceover for audio-only MP4 export without images', () => {
+  const plan = buildFfmpegArgs({
+    inputPath: '/tmp/history.mp3',
+    outputPath: '/tmp/out_ai_cover.mp4',
+    duration: 600,
+    hasVideo: false,
+    hasAudio: true,
+    regions: [],
+    clipStart: 60,
+    clipEnd: 120,
+    aspectRatio: '9:16',
+    aspectFit: 'cover',
+    coverImagePath: '/tmp/cover.png',
+    replacementAudioPath: '/tmp/ai_voiceover.m4a',
+    replacementAudioDuration: 54.5,
+    voiceModeLabel: 'AI · 沉稳男声',
+  });
+
+  assert.equal(plan.outputDuration, 54.5);
+  assert.ok(plan.args.includes('/tmp/ai_voiceover.m4a'));
+  assert.ok(!plan.args.includes('/tmp/history.mp3'));
+  assert.ok(plan.args.includes('/tmp/cover.png'));
+  assert.ok(plan.args.includes('stillimage'));
+  const fcIdx = plan.args.indexOf('-filter_complex');
+  assert.match(plan.args[fcIdx + 1], /trim=duration=54\.500/);
+  assert.match(plan.summary, /AI · 沉稳男声/);
+  assert.match(plan.summary, /不生图/);
+});
+
+test('buildFfmpegArgs replaces video audio with AI voiceover and clones tail frame when AI voice is longer', () => {
+  const plan = buildFfmpegArgs({
+    inputPath: '/tmp/reel.mp4',
+    outputPath: '/tmp/out_ai_video.mp4',
+    duration: 12,
+    hasVideo: true,
+    hasAudio: true,
+    regions: [],
+    clipStart: 0,
+    clipEnd: 5,
+    replacementAudioPath: '/tmp/ai_voiceover.m4a',
+    replacementAudioDuration: 6.4,
+    voiceModeLabel: 'AI · 知性女声',
+  });
+
+  assert.equal(plan.outputDuration, 6.4);
+  assert.ok(plan.args.includes('/tmp/ai_voiceover.m4a'));
+  assert.ok(plan.args.includes('1:a:0'));
+  const fcIdx = plan.args.indexOf('-filter_complex');
+  assert.notEqual(fcIdx, -1);
+  assert.match(plan.args[fcIdx + 1], /tpad=stop_mode=clone:stop_duration=1\.400/);
+  assert.match(plan.summary, /AI · 知性女声/);
+});
+
+test('buildFfmpegArgs avoids redundant upscaling and keeps lossless copy when source already matches target aspect ratio', () => {
+  // 720x1280 is already 9:16 -> no redundant scale=1080:1920, instant stream copy!
+  const matching = buildFfmpegArgs({
+    inputPath: '/tmp/vertical.mp4',
+    outputPath: '/tmp/out.mp4',
+    duration: 560,
+    sourceWidth: 720,
+    sourceHeight: 1280,
+    hasAudio: true,
+    regions: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+  });
+  assert.equal(matching.isLosslessVideoCopy, true);
+  assert.ok(matching.args.includes('copy'));
+  assert.equal(matching.args.includes('-filter_complex'), false);
+
+  // 1280x720 exported to 9:16 -> ratio differs, must apply scale+pad filter
+  const mismatched = buildFfmpegArgs({
+    inputPath: '/tmp/landscape.mp4',
+    outputPath: '/tmp/out2.mp4',
+    duration: 20,
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    hasAudio: true,
+    regions: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+  });
+  assert.equal(mismatched.isLosslessVideoCopy, false);
+  const fcIdx = mismatched.args.indexOf('-filter_complex');
+  assert.notEqual(fcIdx, -1);
+  assert.match(mismatched.args[fcIdx + 1], /scale=1080:1920/);
+});
+
+test('buildFfmpegArgs uses fast 2fps ultrafast stillimage preset for long audio-only MP4 exports (>30s)', () => {
+  const longAudio = buildFfmpegArgs({
+    inputPath: '/tmp/podcast.mp3',
+    outputPath: '/tmp/podcast.mp4',
+    duration: 600,
+    hasVideo: false,
+    hasAudio: true,
+    aspectRatio: '9:16',
+    regions: [],
+  });
+  assert.ok(longAudio.args.includes('ultrafast'));
+  const fcIdx = longAudio.args.indexOf('-filter_complex');
+  assert.match(longAudio.args[fcIdx + 1], /r=2:d=600\.000/);
+});
+
+test('buildFfmpegArgs burns custom cover into opening frames (t < 0.25s) AND attaches MP4 cover metadata for both cut and non-cut videos', () => {
+  // 1. Cut + muffle + matching 9:16 720x1280 source + cover
+  const cutWithCover = buildFfmpegArgs({
+    inputPath: '/tmp/vertical.mp4',
+    outputPath: '/tmp/out_cover_cut.mp4',
+    duration: 561,
+    sourceWidth: 720,
+    sourceHeight: 1280,
+    hasAudio: true,
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    coverImagePath: '/tmp/cover.png',
+    regions: [
+      { id: 'c1', start: 140, end: 147, mode: 'cut', label: '剪除', intensity: 0.85, fadeMs: 25 },
+      { id: 'm1', start: 480, end: 486, mode: 'muffle', label: '模糊', intensity: 0.85, fadeMs: 25 },
+    ],
+  });
+  const cutFc = cutWithCover.args[cutWithCover.args.indexOf('-filter_complex') + 1];
+  assert.match(cutFc, /\[1:v\]scale=720:1280:force_original_aspect_ratio=decrease/);
+  assert.match(cutFc, /overlay=0:0:enable='lt\(t,0\.250\)':eof_action=repeat\[vout\]/);
+  assert.ok(cutWithCover.args.includes('attached_pic'));
+
+  // 2. Full video with no edits except cover -> burns cover onto opening frames too
+  const plainWithCover = buildFfmpegArgs({
+    inputPath: '/tmp/vertical.mp4',
+    outputPath: '/tmp/out_cover_plain.mp4',
+    duration: 30,
+    sourceWidth: 720,
+    sourceHeight: 1280,
+    hasAudio: true,
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    coverImagePath: '/tmp/cover.png',
+    regions: [],
+  });
+  assert.equal(plainWithCover.isLosslessVideoCopy, false);
+  const plainFc = plainWithCover.args[plainWithCover.args.indexOf('-filter_complex') + 1];
+  assert.match(plainFc, /overlay=0:0:enable='lt\(t,0\.250\)':eof_action=repeat\[vout\]/);
+  assert.ok(plainWithCover.args.includes('attached_pic'));
+});
+
+test('buildFfmpegArgs holds custom cover for at least 2 seconds on AI voiceover video exports', () => {
+  assert.ok(COVER_AI_OPENING_HOLD_SECONDS >= 2);
+  const aiVideoWithCover = buildFfmpegArgs({
+    inputPath: '/tmp/reel.mp4',
+    outputPath: '/tmp/out_ai_video_cover.mp4',
+    duration: 15,
+    sourceWidth: 720,
+    sourceHeight: 1280,
+    hasVideo: true,
+    hasAudio: true,
+    regions: [],
+    clipStart: 0,
+    clipEnd: 10,
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    coverImagePath: '/tmp/cover.png',
+    replacementAudioPath: '/tmp/ai_voiceover.m4a',
+    replacementAudioDuration: 10,
+    voiceModeLabel: 'AI · 沉稳男声',
+  });
+  const fc = aiVideoWithCover.args[aiVideoWithCover.args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /overlay=0:0:enable='lt\(t,2\.000\)':eof_action=repeat\[vout\]/);
+  assert.ok(aiVideoWithCover.args.includes('attached_pic'));
+  assert.equal(aiVideoWithCover.args.includes('-shortest'), false);
+  assert.ok(aiVideoWithCover.args.includes('-t'));
+  assert.ok(aiVideoWithCover.args.includes('10.000'));
+});
+
+
+
 

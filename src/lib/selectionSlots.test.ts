@@ -8,10 +8,14 @@ import {
   removeSelectionSlot,
   resolveSlotPlaybackStart,
   resolveSlotTargetSegmentId,
+  syncLinkedRegionRange,
+  syncProcessSlotFromRegion,
   toggleSlotLockById,
+  unlinkRegionFromSlots,
   updateEditableSlotById,
   updateSlotById,
 } from './selectionSlots.ts';
+import type { AudioRegion } from './types.ts';
 
 test('createDefaultSelectionSlots initializes independent empty slots with tab-scoped prefixes', () => {
   const exportSlots = createDefaultSelectionSlots(2, 'export');
@@ -138,4 +142,78 @@ test('resolveSlotPlaybackStart resumes from currentTime when inside slot and fal
   assert.equal(resolveSlotPlaybackStart(2.0, 8.0, 9.2), 2.0);
   assert.equal(resolveSlotPlaybackStart(2.0, 8.0, 8.0), 2.0);
   assert.equal(resolveSlotPlaybackStart(2.0, 8.0, 7.98), 2.0);
+});
+
+test('syncLinkedRegionRange immediately syncs marked region start/end when process slot changes bounds', () => {
+  const regions: AudioRegion[] = [
+    {
+      id: 'reg-1',
+      start: 1.0,
+      end: 3.0,
+      mode: 'muffle',
+      label: '选段1',
+      intensity: 0.85,
+      fadeMs: 25,
+      source: 'manual',
+    },
+    {
+      id: 'reg-2',
+      start: 5.0,
+      end: 7.0,
+      mode: 'cut',
+      label: '选段2',
+      intensity: 0.85,
+      fadeMs: 25,
+      source: 'manual',
+    },
+  ];
+
+  // Updating start & end syncs matching region and resorts chronologically
+  const movedPastSecond = syncLinkedRegionRange(
+    regions,
+    { start: 7.5, end: 9.2, locked: false, linkedRegionId: 'reg-1' },
+    12.0,
+  );
+  assert.equal(movedPastSecond[0].id, 'reg-2');
+  assert.equal(movedPastSecond[1].id, 'reg-1');
+  assert.equal(movedPastSecond[1].start, 7.5);
+  assert.equal(movedPastSecond[1].end, 9.2);
+
+  // Invalid temporary range (start > end before user hits 设终点) keeps region untouched
+  const tempInvalid = syncLinkedRegionRange(
+    regions,
+    { start: 4.5, end: 3.0, locked: false, linkedRegionId: 'reg-1' },
+    12.0,
+  );
+  assert.equal(tempInvalid[0].start, 1.0);
+  assert.equal(tempInvalid[0].end, 3.0);
+
+  // Locked slot never mutates region
+  const lockedNoOp = syncLinkedRegionRange(
+    regions,
+    { start: 2.0, end: 4.0, locked: true, linkedRegionId: 'reg-1' },
+    12.0,
+  );
+  assert.equal(lockedNoOp[0].start, 1.0);
+});
+
+test('syncProcessSlotFromRegion and unlinkRegionFromSlots keep slot links clean', () => {
+  let slots = createDefaultSelectionSlots(2, 'process');
+  slots = updateSlotById(slots, 'process-1', {
+    start: 1.0,
+    end: 3.0,
+    linkedRegionId: 'reg-1',
+  });
+
+  const synced = syncProcessSlotFromRegion(slots, 'reg-1', {
+    start: 1.4,
+    end: 3.6,
+    label: '敏感姓名',
+  });
+  assert.equal(synced[0].start, 1.4);
+  assert.equal(synced[0].end, 3.6);
+  assert.equal(synced[0].name, '敏感姓名');
+
+  const unlinked = unlinkRegionFromSlots(synced, 'reg-1');
+  assert.equal(unlinked[0].linkedRegionId, null);
 });

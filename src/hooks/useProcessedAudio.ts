@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { getActiveRegionAtTime, intensityToCutoffHz } from '../lib/timelineMath.ts';
+import {
+  getActiveRegionAtTime,
+  intensityToCutoffHz,
+  resolveCutPlaybackAction,
+} from '../lib/timelineMath.ts';
 import type { AudioRegion } from '../lib/types.ts';
 
 interface AudioGraph {
@@ -64,13 +68,27 @@ function ensureAudioGraph(videoEl: HTMLVideoElement): AudioGraph | null {
   }
 }
 
+export function unlockProcessedAudio(videoEl: HTMLVideoElement | null): void {
+  if (!videoEl) return;
+  const graph = ensureAudioGraph(videoEl);
+  if (graph && graph.ctx.state === 'suspended') {
+    graph.ctx.resume().catch(() => {});
+  }
+}
+
+export interface RangePlaybackContext {
+  start: number;
+  end: number;
+  allowCutAudio?: boolean;
+}
+
 export function useProcessedAudio(
   videoRef: React.RefObject<HTMLVideoElement | null>,
   videoUrl: string | null,
   regions: AudioRegion[],
   previewProcessed: boolean,
   isPlaying: boolean,
-  disableCutSkip = false,
+  rangePlaybackRef?: React.RefObject<RangePlaybackContext | null>,
 ) {
   const regionsRef = useRef(regions);
   regionsRef.current = regions;
@@ -78,65 +96,100 @@ export function useProcessedAudio(
   const previewRef = useRef(previewProcessed);
   previewRef.current = previewProcessed;
 
-  const disableCutSkipRef = useRef(disableCutSkip);
-  disableCutSkipRef.current = disableCutSkip;
+  const pendingCutSeekRef = useRef<{ target: number; startedAt: number } | null>(null);
 
-  const applyAudioForCurrentFrame = useCallback((videoEl: HTMLVideoElement, forcePlaying = false) => {
-    const graph = connectedElements.get(videoEl);
-    const t = videoEl.currentTime;
-    const active = previewRef.current ? getActiveRegionAtTime(t, regionsRef.current) : null;
-    const playingNow = forcePlaying || !videoEl.paused;
+  const applyAudioForCurrentFrame = useCallback(
+    (videoEl: HTMLVideoElement, forcePlaying = false) => {
+      const graph = connectedElements.get(videoEl);
+      const t = videoEl.currentTime;
+      const activeRange = rangePlaybackRef?.current ?? null;
+      const cutSkipDisabled = Boolean(activeRange?.allowCutAudio);
+      const active = previewRef.current ? getActiveRegionAtTime(t, regionsRef.current) : null;
+      const inCutRegion =
+        previewRef.current &&
+        regionsRef.current.some(
+          (r) => r.mode === 'cut' && t >= r.start - 0.005 && t <= r.end + 0.005,
+        );
+      const playingNow = forcePlaying || !videoEl.paused;
 
-    // Skip over cut segments during full playback when previewing processed output
-    if (
-      previewRef.current &&
-      !disableCutSkipRef.current &&
-      playingNow &&
-      active &&
-      active.mode === 'cut'
-    ) {
-      const nextTime = Math.min(videoEl.duration || active.end, active.end + 0.02);
-      if (nextTime > t && nextTime < (videoEl.duration || Infinity) - 0.05) {
-        videoEl.currentTime = nextTime;
-      } else {
-        videoEl.pause();
+      if (pendingCutSeekRef.current) {
+        const pending = pendingCutSeekRef.current;
+        const reachedTarget = !videoEl.seeking && Math.abs(t - pending.target) < 0.25;
+        const timedOut = performance.now() - pending.startedAt > 750;
+        if (reachedTarget || timedOut) {
+          pendingCutSeekRef.current = null;
+        }
       }
-    }
 
-    if (!graph) return;
+      // Skip over cut segments during full and slot/segment playback when previewing processed output
+      if (
+        !videoEl.seeking &&
+        !pendingCutSeekRef.current &&
+        previewRef.current &&
+        !cutSkipDisabled &&
+        playingNow &&
+        inCutRegion
+      ) {
+        const action = resolveCutPlaybackAction({
+          currentTime: t,
+          duration: videoEl.duration,
+          regions: regionsRef.current,
+          previewProcessed: previewRef.current,
+          disableCutSkip: cutSkipDisabled,
+          isInitialPlay: forcePlaying,
+          ended: videoEl.ended,
+          rangeStart: activeRange?.start,
+          rangeEnd: activeRange?.end,
+        });
+        if (action.type === 'seek') {
+          pendingCutSeekRef.current = { target: action.targetTime, startedAt: performance.now() };
+          videoEl.currentTime = action.targetTime;
+        } else if (action.type === 'pause') {
+          videoEl.pause();
+        }
+      }
 
-    if (playingNow && graph.ctx.state === 'suspended') {
-      graph.ctx.resume().catch(() => {});
-    }
+      if (!graph) return;
 
-    const now = graph.ctx.currentTime;
-    if (!active || !playingNow || !previewRef.current) {
-      graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.mainGain.gain.setTargetAtTime(1.0, now, 0.01);
-      graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
-    } else if (active.mode === 'muffle') {
-      const cutoff = intensityToCutoffHz(active.intensity);
-      graph.filter1.frequency.setTargetAtTime(cutoff, now, 0.012);
-      graph.filter2.frequency.setTargetAtTime(
-        active.intensity >= 0.55 ? Math.max(150, cutoff - 35) : 20000,
-        now,
-        0.012,
-      );
-      graph.mainGain.gain.setTargetAtTime(0.82, now, 0.012);
-      graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
-    } else if (active.mode === 'mute') {
-      graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.mainGain.gain.setTargetAtTime(0.0, now, 0.008);
-      graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
-    } else if (active.mode === 'beep') {
-      graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
-      graph.mainGain.gain.setTargetAtTime(0.0, now, 0.008);
-      graph.beepGain.gain.setTargetAtTime(0.22, now, 0.008);
-    }
-  }, []);
+      if (playingNow && graph.ctx.state === 'suspended') {
+        graph.ctx.resume().catch(() => {});
+      }
+
+      const now = graph.ctx.currentTime;
+      if (inCutRegion && !cutSkipDisabled && playingNow && previewRef.current) {
+        graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.mainGain.gain.setTargetAtTime(0.0, now, 0.006);
+        graph.beepGain.gain.setTargetAtTime(0.0, now, 0.006);
+      } else if (!active || !playingNow || !previewRef.current || active.mode === 'cut') {
+        graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.mainGain.gain.setTargetAtTime(1.0, now, 0.01);
+        graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
+      } else if (active.mode === 'muffle') {
+        const cutoff = intensityToCutoffHz(active.intensity);
+        graph.filter1.frequency.setTargetAtTime(cutoff, now, 0.012);
+        graph.filter2.frequency.setTargetAtTime(
+          active.intensity >= 0.55 ? Math.max(150, cutoff - 35) : 20000,
+          now,
+          0.012,
+        );
+        graph.mainGain.gain.setTargetAtTime(0.82, now, 0.012);
+        graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
+      } else if (active.mode === 'mute') {
+        graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.mainGain.gain.setTargetAtTime(0.0, now, 0.008);
+        graph.beepGain.gain.setTargetAtTime(0.0, now, 0.008);
+      } else if (active.mode === 'beep') {
+        graph.filter1.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.filter2.frequency.setTargetAtTime(20000, now, 0.01);
+        graph.mainGain.gain.setTargetAtTime(0.0, now, 0.008);
+        graph.beepGain.gain.setTargetAtTime(0.22, now, 0.008);
+      }
+    },
+    [rangePlaybackRef],
+  );
 
   // Attach Web Audio graph whenever a video element mounts / videoUrl changes
   useEffect(() => {

@@ -1,4 +1,5 @@
-import type { SplitSegmentInput } from './types.ts';
+import { clampRegion } from './timelineMath.ts';
+import type { AudioRegion, SplitSegmentInput } from './types.ts';
 
 export type SelectionSlotTab = 'export' | 'process';
 
@@ -158,4 +159,83 @@ export function removeSelectionSlot(
       ? nextSlots[Math.min(idx, nextSlots.length - 1)].id
       : activeSlotId;
   return { slots: nextSlots, nextActiveId, removedSlot };
+}
+
+export function syncLinkedRegionRange(
+  regions: ReadonlyArray<AudioRegion>,
+  slot: Pick<RangeSelectionSlot, 'start' | 'end' | 'locked' | 'linkedRegionId'>,
+  mediaDuration: number,
+  minRegionDuration = 0.08,
+): AudioRegion[] {
+  if (
+    slot.locked ||
+    !slot.linkedRegionId ||
+    !isSlotRangeValid(slot) ||
+    !Number.isFinite(mediaDuration) ||
+    mediaDuration <= 0
+  ) {
+    return [...regions];
+  }
+  const targetIdx = regions.findIndex((r) => r.id === slot.linkedRegionId);
+  if (targetIdx === -1) {
+    return [...regions];
+  }
+  const clamped = clampRegion(slot.start!, slot.end!, mediaDuration, minRegionDuration);
+  const existing = regions[targetIdx];
+  if (
+    Math.abs(existing.start - clamped.start) < 0.001 &&
+    Math.abs(existing.end - clamped.end) < 0.001
+  ) {
+    return [...regions];
+  }
+  return regions
+    .map((r) =>
+      r.id === slot.linkedRegionId
+        ? { ...r, start: clamped.start, end: clamped.end }
+        : r,
+    )
+    .sort((a, b) => a.start - b.start);
+}
+
+export function syncProcessSlotFromRegion(
+  slots: ReadonlyArray<RangeSelectionSlot>,
+  regionId: string,
+  patch: Partial<Pick<AudioRegion, 'start' | 'end' | 'label'>>,
+): RangeSelectionSlot[] {
+  let changed = false;
+  const next = slots.map((slot) => {
+    if (slot.linkedRegionId !== regionId || slot.locked) {
+      return slot;
+    }
+    const nextStart = patch.start !== undefined ? patch.start : slot.start;
+    const nextEnd = patch.end !== undefined ? patch.end : slot.end;
+    const nextName =
+      patch.label !== undefined && patch.label.trim().length > 0
+        ? patch.label.trim()
+        : slot.name;
+    if (nextStart === slot.start && nextEnd === slot.end && nextName === slot.name) {
+      return slot;
+    }
+    changed = true;
+    return {
+      ...slot,
+      start: nextStart,
+      end: nextEnd,
+      name: nextName,
+    };
+  });
+  return changed ? next : [...slots];
+}
+
+export function unlinkRegionFromSlots(
+  slots: ReadonlyArray<RangeSelectionSlot>,
+  regionId: string,
+): RangeSelectionSlot[] {
+  let changed = false;
+  const next = slots.map((slot) => {
+    if (slot.linkedRegionId !== regionId) return slot;
+    changed = true;
+    return { ...slot, linkedRegionId: null };
+  });
+  return changed ? next : [...slots];
 }
