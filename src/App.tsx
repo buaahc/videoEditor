@@ -45,6 +45,16 @@ import {
   type VoiceBlurProjectFile,
 } from './lib/projectFile.ts';
 import {
+  checkOrRequestMediaReadPermission,
+  findRememberedMediaHandle,
+  formatProjectSavedNotice,
+  loadProjectPathMemo,
+  removeRememberedMediaHandle,
+  saveProjectPathMemo,
+  saveRememberedMediaHandle,
+  type RememberedMediaEntry,
+} from './lib/mediaHandleStore.ts';
+import {
   appendSelectionSlot,
   createDefaultSelectionSlots,
   duplicateSelectionSlot,
@@ -302,6 +312,9 @@ export default function App() {
 
   // Project save/load state
   const [currentProjectName, setCurrentProjectName] = useState<string | null>(null);
+  const [currentProjectPath, setCurrentProjectPath] = useState<string>('');
+  const [rememberedMediaEntry, setRememberedMediaEntry] =
+    useState<RememberedMediaEntry | null>(null);
   const [pendingProject, setPendingProject] = useState<VoiceBlurProjectFile | null>(null);
   const [pendingVideoLoadError, setPendingVideoLoadError] = useState<string | null>(null);
   const [isSavingProject, setIsSavingProject] = useState(false);
@@ -428,6 +441,10 @@ export default function App() {
     }
     if (!options?.preserveProjectName) {
       setCurrentProjectName(null);
+      setCurrentProjectPath('');
+    }
+    if (!options?.preserveProjectHandle) {
+      setRememberedMediaEntry(null);
     }
   }, []);
 
@@ -583,7 +600,7 @@ export default function App() {
   );
 
   const handleFileSelected = useCallback(
-    async (file: File) => {
+    async (file: File, fileHandle?: ProjectFileHandle | null) => {
       setIsLoadingMedia(true);
       setLoadingMessage(`正在准备上传「${file.name}」…`);
       setMediaError(null);
@@ -675,6 +692,14 @@ export default function App() {
         setProbe(enrichedProbe);
         setVideoUrl(localUrl);
         setPeaks(wave.peaks);
+        setRememberedMediaEntry(null);
+
+        if (fileHandle) {
+          void saveRememberedMediaHandle(
+            { fileName: enrichedProbe.fileName, fileSize: enrichedProbe.fileSize },
+            fileHandle,
+          );
+        }
 
         if (activePending) {
           setPendingProject(null);
@@ -702,6 +727,79 @@ export default function App() {
     },
     [applyProjectToLoadedVideo, resetProjectState],
   );
+
+  const handleTriggerSelectMedia = useCallback(
+    async (fallbackInput: HTMLInputElement | null) => {
+      type OpenPickerWindow = Window & {
+        showOpenFilePicker?: (options?: {
+          multiple?: boolean;
+          types?: Array<{
+            description?: string;
+            accept: Record<string, string[]>;
+          }>;
+        }) => Promise<ProjectFileHandle[]>;
+      };
+
+      const fsWindow = window as OpenPickerWindow;
+      if (typeof fsWindow.showOpenFilePicker === 'function') {
+        try {
+          const [handle] = await fsWindow.showOpenFilePicker({
+            multiple: false,
+            types: [
+              {
+                description: '音视频文件 (MP4/MOV/MKV/WebM/MP3/WAV/M4A)',
+                accept: {
+                  'video/*': ['.mp4', '.mov', '.mkv', '.webm', '.avi'],
+                  'audio/*': ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'],
+                },
+              },
+            ],
+          });
+          if (handle && typeof handle.getFile === 'function') {
+            const file = await handle.getFile();
+            await handleFileSelected(file, handle);
+            return;
+          }
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+
+      fallbackInput?.click();
+    },
+    [handleFileSelected],
+  );
+
+  const handleRestoreRememberedMedia = useCallback(async () => {
+    if (!rememberedMediaEntry) return;
+    try {
+      const perm = await checkOrRequestMediaReadPermission(rememberedMediaEntry.handle, true);
+      if (perm !== 'granted') {
+        setProjectNotice({
+          kind: 'error',
+          text: '未获得原文件读取权限，请手动拖入原音视频文件',
+        });
+        return;
+      }
+      if (typeof rememberedMediaEntry.handle.getFile !== 'function') {
+        throw new Error('当前浏览器无法读取已保存的文件句柄');
+      }
+      const file = await rememberedMediaEntry.handle.getFile();
+      await handleFileSelected(file, rememberedMediaEntry.handle);
+    } catch {
+      await removeRememberedMediaHandle({
+        fileName: rememberedMediaEntry.fileName,
+        fileSize: rememberedMediaEntry.fileSize,
+      });
+      setRememberedMediaEntry(null);
+      setProjectNotice({
+        kind: 'error',
+        text: '原文件可能已被移动或删除，请手动拖入原音视频文件',
+      });
+    }
+  }, [handleFileSelected, rememberedMediaEntry]);
 
   // Support ?autostart=1 for immediate demo studio launch
   useEffect(() => {
@@ -2544,6 +2642,7 @@ export default function App() {
         exportSlots,
         processSlots,
         activeSlotTab,
+        ...(currentProjectPath.trim() ? { projectFilePath: currentProjectPath.trim() } : {}),
       });
       return encodeProjectFile(project);
     },
@@ -2551,6 +2650,7 @@ export default function App() {
       activeSlotTab,
       aspectFit,
       aspectRatio,
+      currentProjectPath,
       exportSegments,
       exportSlots,
       probe,
@@ -2560,13 +2660,39 @@ export default function App() {
     ],
   );
 
-  const handleProjectSaved = useCallback((result: SaveProjectResultInfo) => {
-    setCurrentProjectName(result.fileName);
-    setProjectNotice({
-      kind: 'success',
-      text: `已保存工程文件「${result.fileName}」（下次可导入继续编辑）`,
-    });
-  }, []);
+  const handleUpdateProjectPath = useCallback(
+    (nextPath: string) => {
+      const cleaned = nextPath.trim();
+      setCurrentProjectPath(cleaned);
+      saveProjectPathMemo(currentProjectName || probe?.fileName, cleaned);
+      setProjectNotice({
+        kind: 'success',
+        text: cleaned
+          ? `已记录工程路径备注「${cleaned}」（按 Ctrl+S 保存时会随工程写入）`
+          : '已清除工程路径备注',
+      });
+    },
+    [currentProjectName, probe?.fileName],
+  );
+
+  const handleProjectSaved = useCallback(
+    (result: SaveProjectResultInfo) => {
+      setCurrentProjectName(result.fileName);
+      const memoPath = currentProjectPath.trim() || loadProjectPathMemo(result.fileName);
+      if (memoPath && !currentProjectPath.trim()) {
+        setCurrentProjectPath(memoPath);
+      }
+      setProjectNotice({
+        kind: 'success',
+        text: formatProjectSavedNotice({
+          fileName: result.fileName,
+          recordedPath: memoPath,
+          viaFallbackDownload: true,
+        }),
+      });
+    },
+    [currentProjectPath],
+  );
 
   const handleSaveProject = useCallback(
     async (saveAs = false) => {
@@ -2603,9 +2729,15 @@ export default function App() {
           );
           await writable.close();
 
+          const savedName = existingHandle.name || defaultFileName;
+          const memoPath = currentProjectPath.trim() || loadProjectPathMemo(savedName);
           setProjectNotice({
             kind: 'success',
-            text: `已保存工程文件「${existingHandle.name || defaultFileName}」`,
+            text: formatProjectSavedNotice({
+              fileName: savedName,
+              recordedPath: memoPath,
+              overwrittenInPlace: true,
+            }),
           });
           return;
         } catch {
@@ -2642,12 +2774,18 @@ export default function App() {
           savedProjectHandleRef.current = fileHandle;
           const savedName = fileHandle.name || defaultFileName;
           setCurrentProjectName(savedName);
+          const memoPath =
+            (saveAs ? loadProjectPathMemo(savedName) : currentProjectPath.trim() || loadProjectPathMemo(savedName)) ||
+            '';
+          setCurrentProjectPath(memoPath);
 
           setProjectNotice({
             kind: 'success',
-            text: saveAs
-              ? `已另存工程文件「${savedName}」`
-              : `已保存工程文件「${savedName}」`,
+            text: formatProjectSavedNotice({
+              fileName: savedName,
+              recordedPath: memoPath,
+              saveAs,
+            }),
           });
           return;
         } catch (err) {
@@ -2673,7 +2811,7 @@ export default function App() {
       );
       setIsSaveProjectOpen(true);
     },
-    [buildSerializedProjectJson, currentProjectName, probe],
+    [buildSerializedProjectJson, currentProjectPath, probe],
   );
 
   const handleSaveProjectDirectly = useCallback(
@@ -2788,6 +2926,43 @@ export default function App() {
         setPendingProject(project);
         setPendingVideoLoadError(reason);
         setMediaError(null);
+
+        // Check browser IndexedDB for a previously remembered local file handle.
+        const remembered = await findRememberedMediaHandle({
+          fileName: project.sourceVideo.fileName,
+          fileSize: project.sourceVideo.fileSize,
+        });
+        if (remembered) {
+          try {
+            const perm = await checkOrRequestMediaReadPermission(remembered.handle, false);
+            if (perm === 'granted' && typeof remembered.handle.getFile === 'function') {
+              const localFile = await remembered.handle.getFile();
+              pendingProjectRef.current = project;
+              setIsLoadingMedia(false);
+              await handleFileSelected(localFile, remembered.handle);
+              return;
+            }
+            if (perm === 'prompt') {
+              setRememberedMediaEntry(remembered);
+              setProjectNotice({
+                kind: 'success',
+                text: `已找到本机浏览器记住的「${remembered.fileName}」，请点击「一键授权恢复」`,
+              });
+              return;
+            }
+            await removeRememberedMediaHandle({
+              fileName: remembered.fileName,
+              fileSize: remembered.fileSize,
+            });
+          } catch {
+            await removeRememberedMediaHandle({
+              fileName: remembered.fileName,
+              fileSize: remembered.fileSize,
+            });
+          }
+        }
+
+        setRememberedMediaEntry(null);
         setProjectNotice({
           kind: 'error',
           text: `自动读取${mediaNoun}失败，请按提示手动拖入「${project.sourceVideo.fileName}」`,
@@ -2796,7 +2971,7 @@ export default function App() {
         setIsLoadingMedia(false);
       }
     },
-    [applyProjectToLoadedVideo, handleLoadDemo, resetProjectState],
+    [applyProjectToLoadedVideo, handleFileSelected, handleLoadDemo, resetProjectState],
   );
 
   const handleImportProjectFile = useCallback(
@@ -2832,12 +3007,14 @@ export default function App() {
           }
           savedProjectHandleRef.current = fileHandle ?? null;
           setCurrentProjectName(file.name);
+          setCurrentProjectPath(project.projectFilePath || loadProjectPathMemo(file.name) || '');
           setPendingProject(null);
           setPendingVideoLoadError(null);
           applyProjectToLoadedVideo(project, updatedProbe);
           return;
         }
 
+        setCurrentProjectPath(project.projectFilePath || loadProjectPathMemo(file.name) || '');
         await handleRestoreVideoFromProject(project, file.name, fileHandle ?? null);
       } catch (err) {
         setProjectNotice({
@@ -3030,30 +3207,37 @@ export default function App() {
       <TopBar
         probe={probe}
         projectName={currentProjectName}
+        projectPath={currentProjectPath}
         regionCount={regions.filter((r) => r.mode !== 'bypass').length}
         exportCount={Math.max(1, exportSegments.length)}
         isSavingProject={isSavingProject}
-        onReplaceVideo={() => replaceInputRef.current?.click()}
+        onReplaceVideo={() => void handleTriggerSelectMedia(replaceInputRef.current)}
         onImportProject={() => void handleTriggerImportProject()}
         onExportProject={() => void handleSaveProjectDirectly()}
         onSaveProjectAs={() => void handleSaveProjectAs()}
+        onUpdateProjectPath={handleUpdateProjectPath}
         onOpenExport={handleDirectExport}
         isExporting={isExporting}
       />
 
       {!probe || !videoUrl ? (
         <DropzoneView
-          onFileSelected={(file) => void handleFileSelected(file)}
+          onFileSelected={(file, fileHandle) => void handleFileSelected(file, fileHandle)}
+          onTriggerSelectMedia={(fallback) => void handleTriggerSelectMedia(fallback)}
           onImportProjectFile={(file, fileHandle) => void handleImportProjectFile(file, fileHandle)}
           onTriggerImportProject={() => void handleTriggerImportProject()}
           onLoadDemo={() => void handleLoadDemo()}
           pendingProject={pendingProject}
           pendingVideoLoadError={pendingVideoLoadError}
+          rememberedMediaName={rememberedMediaEntry?.fileName ?? null}
+          onRestoreRememberedMedia={() => void handleRestoreRememberedMedia()}
           onCancelPendingProject={() => {
             savedProjectHandleRef.current = null;
+            setRememberedMediaEntry(null);
             setPendingProject(null);
             setPendingVideoLoadError(null);
             setCurrentProjectName(null);
+            setCurrentProjectPath('');
           }}
           isLoading={isLoadingMedia}
           loadingMessage={loadingMessage}

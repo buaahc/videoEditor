@@ -81,6 +81,8 @@ export interface VoiceBlurProjectFile {
   exportSlots?: RangeSelectionSlot[];
   processSlots?: RangeSelectionSlot[];
   activeSlotTab?: SelectionSlotTab;
+  /** Optional user-recorded absolute path memo for this .vbproj file (browsers hide parent directories) */
+  projectFilePath?: string;
 }
 
 export interface SerializeProjectInput {
@@ -93,6 +95,7 @@ export interface SerializeProjectInput {
   exportSlots?: RangeSelectionSlot[];
   processSlots?: RangeSelectionSlot[];
   activeSlotTab?: SelectionSlotTab;
+  projectFilePath?: string;
   savedAt?: string;
 }
 
@@ -318,6 +321,7 @@ export function serializeProjectFile(input: SerializeProjectInput): VoiceBlurPro
     ...(input.activeSlotTab === 'export' || input.activeSlotTab === 'process'
       ? { activeSlotTab: input.activeSlotTab }
       : {}),
+    ...(input.projectFilePath?.trim() ? { projectFilePath: input.projectFilePath.trim() } : {}),
   };
 }
 
@@ -519,6 +523,9 @@ export function parseProjectFile(rawJson: string): VoiceBlurProjectFile {
     ...(parsedExportSlots !== undefined ? { exportSlots: parsedExportSlots } : {}),
     ...(parsedProcessSlots !== undefined ? { processSlots: parsedProcessSlots } : {}),
     ...(activeSlotTab !== undefined ? { activeSlotTab } : {}),
+    ...(typeof obj.projectFilePath === 'string' && obj.projectFilePath.trim()
+      ? { projectFilePath: obj.projectFilePath.trim() }
+      : {}),
   };
 }
 

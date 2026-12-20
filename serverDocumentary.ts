@@ -59,6 +59,23 @@ import {
   buildSegmentIntroPrompt,
   parseSegmentIntroResponse,
 } from './src/lib/videoIntro.ts';
+import {
+  buildTranscriptSegmentsFromChunks,
+  computeRateLimitBackoffMs,
+  detectGeminiRateLimit,
+  DOCUMENTARY_ANALYSIS_CONCURRENCY,
+  DOCUMENTARY_AUDIO_SLICE_CONCURRENCY,
+  DOCUMENTARY_TRANSCRIBE_CONCURRENCY,
+  DOCUMENTARY_TTS_CONCURRENCY,
+  GEMINI_IMAGE_TIMEOUT_MS,
+  GEMINI_STORYBOARD_TIMEOUT_MS,
+  GEMINI_TRANSCRIBE_TIMEOUT_MS,
+  GEMINI_TTS_TIMEOUT_MS,
+  resolveImageWorkerConcurrency,
+  runWithConcurrency,
+  withTimeoutSignal,
+  type TranscribedAudioChunk,
+} from './src/lib/documentaryRuntime.ts';
 import type {
   AspectFitMode,
   AudioRegion,
@@ -166,7 +183,12 @@ async function analyzeWindowStoryboard(
   titleHint: string,
   colorMode: DocumentaryColorMode,
   imageProvider: DocumentaryImageProvider = 'gemini',
+  hooks?: {
+    isCancelled?: () => boolean;
+    onRateLimitWait?: (waitSeconds: number) => void;
+  },
 ): Promise<DocumentarySceneItem[]> {
+  const isCancelled = hooks?.isCancelled ?? (() => false);
   const effectiveColor = resolveEffectiveDocumentaryColorMode(colorMode);
   const audioBytes = fs.readFileSync(audioSlicePath);
   if (audioBytes.length === 0) {
@@ -199,60 +221,86 @@ async function analyzeWindowStoryboard(
   ].join('\n');
 
   let lastErr: unknown;
+  let rateLimitWaits = 0;
+  const maxRateLimitWaits = 3;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (isCancelled()) {
+      return buildFallbackStoryboardWindow(
+        chunkStart,
+        chunkEnd,
+        targetScenes,
+        titleHint,
+        effectiveColor,
+      );
+    }
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'audio/mp3',
-                data: base64Audio,
-              },
+      const response = await withTimeoutSignal(
+        GEMINI_STORYBOARD_TIMEOUT_MS,
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'audio/mp3',
+                    data: base64Audio,
+                  },
+                },
+                { text: prompt },
+              ],
             },
-            { text: prompt },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              scenes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start: { type: Type.NUMBER, description: 'Start seconds relative to audio slice' },
-                    end: { type: Type.NUMBER, description: 'End seconds relative to audio slice' },
-                    narrationSummary: { type: Type.STRING, description: 'Concise Chinese summary of narration' },
-                    visualPrompt: { type: Type.STRING, description: 'Detailed English realistic documentary photo prompt' },
-                    hasHuman: {
-                      type: Type.BOOLEAN,
-                      description:
-                        'true if the visualPrompt contains any human figure, face, hand, soldier, crowd, or silhouette; false for pure scenery, architecture, or objects',
+            config: {
+              abortSignal,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  scenes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        start: { type: Type.NUMBER, description: 'Start seconds relative to audio slice' },
+                        end: { type: Type.NUMBER, description: 'End seconds relative to audio slice' },
+                        narrationSummary: { type: Type.STRING, description: 'Concise Chinese summary of narration' },
+                        visualPrompt: { type: Type.STRING, description: 'Detailed English realistic documentary photo prompt' },
+                        hasHuman: {
+                          type: Type.BOOLEAN,
+                          description:
+                            'true if the visualPrompt contains any human figure, face, hand, soldier, crowd, or silhouette; false for pure scenery, architecture, or objects',
+                        },
+                      },
+                      required: ['start', 'end', 'narrationSummary', 'visualPrompt', 'hasHuman'],
                     },
                   },
-                  required: ['start', 'end', 'narrationSummary', 'visualPrompt', 'hasHuman'],
                 },
+                required: ['scenes'],
               },
             },
-            required: ['scenes'],
-          },
-        },
-      });
+          }),
+        '分镜规划',
+      );
 
       const rawText = (response.text ?? '{"scenes":[]}').trim();
       return parseStoryboardChunkResponse(rawText, chunkStart, chunkEnd, targetScenes, titleHint);
     } catch (err) {
       lastErr = err;
-      if (isFatalAuthError(err) || attempt >= 3) {
-        if (isFatalAuthError(err)) throw err;
+      if (isFatalAuthError(err)) throw err;
+      const rateLimit = detectGeminiRateLimit(err);
+      if (rateLimit.isRateLimit && rateLimitWaits < maxRateLimitWaits) {
+        rateLimitWaits += 1;
+        const waitMs = computeRateLimitBackoffMs(rateLimitWaits, rateLimit.retryAfterMs);
+        hooks?.onRateLimitWait?.(Math.ceil(waitMs / 1000));
+        await sleepWithCancel(waitMs, isCancelled);
+        attempt -= 1;
+        continue;
+      }
+      if (attempt >= 3) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 700 * attempt));
+      await sleepWithCancel(700 * attempt, isCancelled);
     }
   }
 
@@ -274,7 +322,12 @@ async function analyzeTranscriptStoryboard(
   titleHint: string,
   colorMode: DocumentaryColorMode,
   imageProvider: DocumentaryImageProvider = 'gemini',
+  hooks?: {
+    isCancelled?: () => boolean;
+    onRateLimitWait?: (waitSeconds: number) => void;
+  },
 ): Promise<DocumentarySceneItem[] | null> {
+  const isCancelled = hooks?.isCancelled ?? (() => false);
   const effectiveColor = resolveEffectiveDocumentaryColorMode(colorMode);
   const transcriptLines = transcriptSegments
     .map((seg) => `[${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s] ${seg.text}`)
@@ -301,46 +354,64 @@ async function analyzeTranscriptStoryboard(
     transcriptLines,
   ].join('\n');
 
+  let rateLimitWaits = 0;
+  const maxRateLimitWaits = 3;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
+    if (isCancelled()) return null;
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              scenes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start: { type: Type.NUMBER, description: 'Start seconds' },
-                    end: { type: Type.NUMBER, description: 'End seconds' },
-                    narrationSummary: { type: Type.STRING, description: 'Concise Chinese summary' },
-                    visualPrompt: { type: Type.STRING, description: 'Detailed English realistic documentary photo prompt' },
-                    hasHuman: {
-                      type: Type.BOOLEAN,
-                      description:
-                        'true if the visualPrompt contains any human figure, face, hand, soldier, crowd, or silhouette; false for pure scenery, architecture, or objects',
+      const response = await withTimeoutSignal(
+        GEMINI_STORYBOARD_TIMEOUT_MS,
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: prompt,
+            config: {
+              abortSignal,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  scenes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        start: { type: Type.NUMBER, description: 'Start seconds' },
+                        end: { type: Type.NUMBER, description: 'End seconds' },
+                        narrationSummary: { type: Type.STRING, description: 'Concise Chinese summary' },
+                        visualPrompt: { type: Type.STRING, description: 'Detailed English realistic documentary photo prompt' },
+                        hasHuman: {
+                          type: Type.BOOLEAN,
+                          description:
+                            'true if the visualPrompt contains any human figure, face, hand, soldier, crowd, or silhouette; false for pure scenery, architecture, or objects',
+                        },
+                      },
+                      required: ['start', 'end', 'narrationSummary', 'visualPrompt', 'hasHuman'],
                     },
                   },
-                  required: ['start', 'end', 'narrationSummary', 'visualPrompt', 'hasHuman'],
                 },
+                required: ['scenes'],
               },
             },
-            required: ['scenes'],
-          },
-        },
-      });
+          }),
+        '字幕分镜规划',
+      );
       const rawText = (response.text ?? '{"scenes":[]}').trim();
       const parsed = parseStoryboardChunkResponse(rawText, 0, totalDuration, targetScenes, titleHint);
       if (parsed.length > 0) return parsed;
     } catch (err) {
       if (isFatalAuthError(err)) throw err;
-      await new Promise((r) => setTimeout(r, 600 * attempt));
+      const rateLimit = detectGeminiRateLimit(err);
+      if (rateLimit.isRateLimit && rateLimitWaits < maxRateLimitWaits) {
+        rateLimitWaits += 1;
+        const waitMs = computeRateLimitBackoffMs(rateLimitWaits, rateLimit.retryAfterMs);
+        hooks?.onRateLimitWait?.(Math.ceil(waitMs / 1000));
+        await sleepWithCancel(waitMs, isCancelled);
+        attempt -= 1;
+        continue;
+      }
+      await sleepWithCancel(600 * attempt, isCancelled);
     }
   }
   return null;
@@ -790,17 +861,23 @@ async function generateSceneImageFile(
         continue;
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite-image',
-        contents: {
-          parts: [{ text: attempts[i] }],
-        },
-        config: {
-          imageConfig: {
-            aspectRatio: apiAspectRatio,
-          },
-        },
-      });
+      const response = await withTimeoutSignal(
+        GEMINI_IMAGE_TIMEOUT_MS,
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite-image',
+            contents: {
+              parts: [{ text: attempts[i] }],
+            },
+            config: {
+              abortSignal,
+              imageConfig: {
+                aspectRatio: apiAspectRatio,
+              },
+            },
+          }),
+        'Gemini 生图',
+      );
 
       for (const part of response.candidates?.[0]?.content?.parts ?? []) {
         if (part.inlineData?.data) {
@@ -816,10 +893,16 @@ async function generateSceneImageFile(
         throw err;
       }
       lastError = err instanceof Error ? err.message : String(err || '生图请求失败');
-      if (err instanceof RateLimitProviderError && rateLimitWaits < maxRateLimitWaits) {
+      const geminiRateLimit =
+        err instanceof RateLimitProviderError
+          ? { isRateLimit: true, retryAfterMs: err.retryAfterMs }
+          : detectGeminiRateLimit(err);
+      if (geminiRateLimit.isRateLimit && rateLimitWaits < maxRateLimitWaits) {
         rateLimitWaits += 1;
-        const backoffScheduleMs = [12000, 20000, 32000, 45000];
-        const waitMs = err.retryAfterMs ?? backoffScheduleMs[rateLimitWaits - 1] ?? 30000;
+        const waitMs =
+          err instanceof RateLimitProviderError
+            ? (err.retryAfterMs ?? [12000, 20000, 32000, 45000][rateLimitWaits - 1] ?? 30000)
+            : computeRateLimitBackoffMs(rateLimitWaits, geminiRateLimit.retryAfterMs);
         hooks?.onRateLimitWait?.(Math.ceil(waitMs / 1000));
         await sleepWithCancel(waitMs, isCancelled);
         i -= 1; // retry the same prompt after rate-limit cooldown
@@ -837,7 +920,12 @@ async function synthesizeTtsWavBuffer(
   ttsAi: GoogleGenAI,
   text: string,
   voiceMode: DocumentaryVoiceMode,
+  hooks?: {
+    isCancelled?: () => boolean;
+    onRateLimitWait?: (waitSeconds: number) => void;
+  },
 ): Promise<Buffer> {
+  const isCancelled = hooks?.isCancelled ?? (() => false);
   const voiceMeta = getDocumentaryVoiceMeta(voiceMode);
   if (!voiceMeta.isAi || !voiceMeta.prebuiltVoiceName) {
     throw new Error('所选声音模式不是 AI 配音模式');
@@ -848,32 +936,43 @@ async function synthesizeTtsWavBuffer(
   }
 
   let lastErr: unknown;
+  let rateLimitWaits = 0;
+  const maxRateLimitWaits = 3;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (isCancelled()) {
+      throw new Error('任务已取消');
+    }
     try {
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const response = await withTimeoutSignal(
+        GEMINI_TTS_TIMEOUT_MS,
+        (abortSignal) =>
+          ttsAi.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: [
               {
-                text: cleanText,
-                speechMetadata: {
-                  style: voiceMeta.stylePrompt,
-                },
+                role: 'user',
+                parts: [
+                  {
+                    text: cleanText,
+                    speechMetadata: {
+                      style: voiceMeta.stylePrompt,
+                    },
+                  },
+                ],
               },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: voiceMeta.prebuiltVoiceName },
+            config: {
+              abortSignal,
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: voiceMeta.prebuiltVoiceName },
+                },
+              },
             },
-          },
-        },
-      });
+          }),
+        'AI 配音合成',
+      );
 
       const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (base64Audio) {
@@ -883,10 +982,22 @@ async function synthesizeTtsWavBuffer(
       lastErr = new Error('AI 语音服务未返回有效音频数据');
     } catch (err) {
       lastErr = err;
-      if (isFatalAuthError(err) || attempt >= 3) {
+      if (isFatalAuthError(err)) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 900 * attempt));
+      const rateLimit = detectGeminiRateLimit(err);
+      if (rateLimit.isRateLimit && rateLimitWaits < maxRateLimitWaits) {
+        rateLimitWaits += 1;
+        const waitMs = computeRateLimitBackoffMs(rateLimitWaits, rateLimit.retryAfterMs);
+        hooks?.onRateLimitWait?.(Math.ceil(waitMs / 1000));
+        await sleepWithCancel(waitMs, isCancelled);
+        attempt -= 1;
+        continue;
+      }
+      if (attempt >= 3) {
+        throw err;
+      }
+      await sleepWithCancel(900 * attempt, isCancelled);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error('AI 配音合成失败');
@@ -916,72 +1027,145 @@ async function transcribeAudioForVoiceover(params: {
   workDir: string;
   isCancelled: () => boolean;
   onProgress?: (completed: number, total: number) => void;
-}): Promise<string> {
-  const { ai, processedAudioPath, duration, workDir, isCancelled, onProgress } = params;
+  onRateLimitWait?: (waitSeconds: number) => void;
+}): Promise<{ narrationText: string; segments: TranscriptSegment[] }> {
+  const {
+    ai,
+    processedAudioPath,
+    duration,
+    workDir,
+    isCancelled,
+    onProgress,
+    onRateLimitWait,
+  } = params;
   const chunkSec = 180;
   const totalChunks = Math.max(1, Math.ceil(duration / chunkSec));
-  const texts: string[] = [];
-
-  for (let i = 0; i < totalChunks; i += 1) {
-    if (isCancelled()) return '';
+  const chunkSpecs = Array.from({ length: totalChunks }, (_, i) => {
     const start = i * chunkSec;
     const span = Math.min(chunkSec, Math.max(0.2, duration - start));
-    const slicePath = path.join(workDir, `tts_src_${i}.mp3`);
-    await execFileAsync(
-      FFMPEG_PATH,
-      [
-        '-y',
-        '-ss',
-        start.toFixed(3),
-        '-t',
-        span.toFixed(3),
-        '-i',
-        processedAudioPath,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-b:a',
-        '32k',
-        slicePath,
-      ],
-      { maxBuffer: 10 * 1024 * 1024 },
-    );
+    return {
+      index: i,
+      start,
+      end: Math.min(duration, start + span),
+      span,
+      slicePath: path.join(workDir, `tts_src_${i}.mp3`),
+    };
+  });
 
-    const bytes = fs.readFileSync(slicePath);
-    if (bytes.length === 0) continue;
-    const b64 = bytes.toString('base64');
-    const prompt =
-      '请精准完整地转录这段音频的口播内容为流畅的中文旁白文稿，忠实保留全部历史事实、人名、地名与叙述内容，适当加上中文标点并去除无意义的卡顿口头禅；只输出纯文稿正文，不要加时间戳、标题或额外说明。';
+  // Slice audio chunks concurrently before calling Gemini transcription
+  await runWithConcurrency(
+    chunkSpecs,
+    DOCUMENTARY_AUDIO_SLICE_CONCURRENCY,
+    async (spec) => {
+      await execFileAsync(
+        FFMPEG_PATH,
+        [
+          '-y',
+          '-ss',
+          spec.start.toFixed(3),
+          '-t',
+          spec.span.toFixed(3),
+          '-i',
+          processedAudioPath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-b:a',
+          '32k',
+          spec.slicePath,
+        ],
+        { maxBuffer: 10 * 1024 * 1024 },
+      );
+      return spec.slicePath;
+    },
+    isCancelled,
+  );
 
-    let chunkText = '';
-    for (const model of ['gemini-3.5-transcribe', 'gemini-4-hydrogen'] as const) {
-      try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: {
-            parts: [
-              { inlineData: { mimeType: 'audio/mp3', data: b64 } },
-              { text: prompt },
-            ],
-          },
-        });
-        const candidate = (res.text ?? '').trim();
-        if (candidate) {
-          chunkText = candidate;
-          break;
-        }
-      } catch (err) {
-        if (isFatalAuthError(err)) throw err;
-        if (model === 'gemini-4-hydrogen') throw err;
-      }
-    }
-    if (chunkText) texts.push(chunkText);
-    onProgress?.(i + 1, totalChunks);
+  if (isCancelled()) {
+    return { narrationText: '', segments: [] };
   }
 
-  return texts.join('\n').trim();
+  let completed = 0;
+  const prompt =
+    '请精准完整地转录这段音频的口播内容为流畅的中文旁白文稿，忠实保留全部历史事实、人名、地名与叙述内容，适当加上中文标点并去除无意义的卡顿口头禅；只输出纯文稿正文，不要加时间戳、标题或额外说明。';
+
+  const transcribedChunks = await runWithConcurrency<
+    (typeof chunkSpecs)[number],
+    TranscribedAudioChunk | null
+  >(
+    chunkSpecs,
+    DOCUMENTARY_TRANSCRIBE_CONCURRENCY,
+    async (spec) => {
+      if (isCancelled() || !fs.existsSync(spec.slicePath)) return null;
+      const bytes = fs.readFileSync(spec.slicePath);
+      if (bytes.length === 0) {
+        completed += 1;
+        onProgress?.(completed, totalChunks);
+        return null;
+      }
+      const b64 = bytes.toString('base64');
+
+      let chunkText = '';
+      for (const model of ['gemini-3.5-transcribe', 'gemini-4-hydrogen'] as const) {
+        let rateLimitWaits = 0;
+        const maxRateLimitWaits = 3;
+        while (!isCancelled()) {
+          try {
+            const res = await withTimeoutSignal(
+              GEMINI_TRANSCRIBE_TIMEOUT_MS,
+              (abortSignal) =>
+                ai.models.generateContent({
+                  model,
+                  contents: {
+                    parts: [
+                      { inlineData: { mimeType: 'audio/mp3', data: b64 } },
+                      { text: prompt },
+                    ],
+                  },
+                  config: { abortSignal },
+                }),
+              '音频文稿转录',
+            );
+            const candidate = (res.text ?? '').trim();
+            if (candidate) {
+              chunkText = candidate;
+            }
+            break;
+          } catch (err) {
+            if (isFatalAuthError(err)) throw err;
+            const rateLimit = detectGeminiRateLimit(err);
+            if (rateLimit.isRateLimit && rateLimitWaits < maxRateLimitWaits) {
+              rateLimitWaits += 1;
+              const waitMs = computeRateLimitBackoffMs(rateLimitWaits, rateLimit.retryAfterMs);
+              onRateLimitWait?.(Math.ceil(waitMs / 1000));
+              await sleepWithCancel(waitMs, isCancelled);
+              continue;
+            }
+            if (model === 'gemini-4-hydrogen') throw err;
+            break;
+          }
+        }
+        if (chunkText) break;
+      }
+
+      completed += 1;
+      onProgress?.(completed, totalChunks);
+      return chunkText
+        ? { start: spec.start, end: spec.end, text: chunkText }
+        : null;
+    },
+    isCancelled,
+  );
+
+  const validChunks = transcribedChunks.filter(
+    (item): item is TranscribedAudioChunk => Boolean(item && item.text.trim()),
+  );
+  return {
+    narrationText: validChunks.map((c) => c.text).join('\n').trim(),
+    segments: buildTranscriptSegmentsFromChunks(validChunks),
+  };
 }
 
 async function synthesizeAiVoiceoverTrack(params: {
@@ -991,32 +1175,38 @@ async function synthesizeAiVoiceoverTrack(params: {
   workDir: string;
   isCancelled: () => boolean;
   onProgress?: (completed: number, total: number) => void;
+  onRateLimitWait?: (waitSeconds: number) => void;
 }): Promise<{ audioPath: string; duration: number }> {
-  const { ttsAi, narrationText, voiceMode, workDir, isCancelled, onProgress } = params;
+  const {
+    ttsAi,
+    narrationText,
+    voiceMode,
+    workDir,
+    isCancelled,
+    onProgress,
+    onRateLimitWait,
+  } = params;
   const chunks = splitNarrationIntoTtsChunks(narrationText, 260);
   if (chunks.length === 0) {
     throw new Error('未能从选段音频中提取出可供 AI 配音的有效语音文稿');
   }
 
-  const wavPaths: string[] = new Array(chunks.length);
-  let nextIdx = 0;
   let completed = 0;
-  const workers = Math.min(2, chunks.length);
-
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (!isCancelled()) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        if (idx >= chunks.length) break;
-        const wavBuf = await synthesizeTtsWavBuffer(ttsAi, chunks[idx], voiceMode);
-        const wavPath = path.join(workDir, `tts_chunk_${String(idx).padStart(4, '0')}.wav`);
-        fs.writeFileSync(wavPath, wavBuf);
-        wavPaths[idx] = wavPath;
-        completed += 1;
-        onProgress?.(completed, chunks.length);
-      }
-    }),
+  const wavPaths = await runWithConcurrency(
+    chunks,
+    DOCUMENTARY_TTS_CONCURRENCY,
+    async (chunkText, idx) => {
+      const wavBuf = await synthesizeTtsWavBuffer(ttsAi, chunkText, voiceMode, {
+        isCancelled,
+        onRateLimitWait,
+      });
+      const wavPath = path.join(workDir, `tts_chunk_${String(idx).padStart(4, '0')}.wav`);
+      fs.writeFileSync(wavPath, wavBuf);
+      completed += 1;
+      onProgress?.(completed, chunks.length);
+      return wavPath;
+    },
+    isCancelled,
   );
 
   if (isCancelled()) {
@@ -1122,13 +1312,14 @@ export async function synthesizeSegmentAiVoiceoverTrack(params: {
       : '';
 
   if (narrationScript.length < 15) {
-    narrationScript = await transcribeAudioForVoiceover({
+    const transcribed = await transcribeAudioForVoiceover({
       ai,
       processedAudioPath,
       duration: originalDuration,
       workDir,
       isCancelled: () => false,
     });
+    narrationScript = transcribed.narrationText;
   }
 
   if (!narrationScript.trim()) {
@@ -1226,13 +1417,14 @@ export async function synthesizeClipAiVoicePreviewWav(params: {
         : '';
 
     if (narrationScript.length < 10) {
-      narrationScript = await transcribeAudioForVoiceover({
+      const transcribed = await transcribeAudioForVoiceover({
         ai,
         processedAudioPath,
         duration: sliceDur,
         workDir,
         isCancelled: () => false,
       });
+      narrationScript = transcribed.narrationText;
     }
 
     const previewText = trimNarrationForPreview(narrationScript, 130);
@@ -1327,11 +1519,12 @@ async function runDocumentaryJob(params: {
     const voiceMeta = getDocumentaryVoiceMeta(voiceMode);
     const useAiVoice = isAiVoiceMode(voiceMode);
 
-    // Stage 2: Reuse existing transcript if available (faster & cheaper), else analyze audio slices
+    // Stage 2: Reuse existing transcript if available (faster & cheaper), else reuse AI voiceover transcript or analyze audio slices
     const targetSceneCount = computeTargetSceneCount(actualDuration, density);
-    const hasUsableTranscript =
-      transcriptSegments.length >= 2 &&
-      transcriptSegments.reduce((sum, s) => sum + s.text.length, 0) >= 30;
+    let effectiveTranscriptSegments: TranscriptSegment[] = transcriptSegments;
+    let hasUsableTranscript =
+      effectiveTranscriptSegments.length >= 2 &&
+      effectiveTranscriptSegments.reduce((sum, s) => sum + s.text.length, 0) >= 30;
 
     // Optional Stage 1b: Synthesize built-in AI voiceover track when user selects an AI voice
     if (useAiVoice) {
@@ -1339,7 +1532,7 @@ async function runDocumentaryJob(params: {
       const effectiveClipEnd = clipEnd ?? media.probe.duration;
       let narrationScript = hasUsableTranscript
         ? extractNarrationTextFromTranscript({
-            segments: transcriptSegments,
+            segments: effectiveTranscriptSegments,
             clipStart: effectiveClipStart,
             clipEnd: effectiveClipEnd,
             regions,
@@ -1349,7 +1542,7 @@ async function runDocumentaryJob(params: {
       if (narrationScript.length < 20) {
         job.stage = `正在提取选段口播文稿以准备「${voiceMeta.label}」配音…`;
         job.progressPct = 7;
-        narrationScript = await transcribeAudioForVoiceover({
+        const transcribed = await transcribeAudioForVoiceover({
           ai,
           processedAudioPath,
           duration: originalAudioDuration,
@@ -1359,8 +1552,17 @@ async function runDocumentaryJob(params: {
             job.stage = `正在提取选段口播文稿（${done} / ${total}）…`;
             job.progressPct = 7 + Math.round((done / Math.max(1, total)) * 4);
           },
+          onRateLimitWait: (waitSeconds) => {
+            job.stage = `文稿转录触发限流，等待 ${waitSeconds}s 后自动继续…`;
+          },
         });
         if (job.cancelled) return;
+        narrationScript = transcribed.narrationText;
+        if (transcribed.segments.length >= 1) {
+          effectiveTranscriptSegments = transcribed.segments;
+          hasUsableTranscript =
+            effectiveTranscriptSegments.reduce((sum, s) => sum + s.text.length, 0) >= 20;
+        }
       }
 
       if (!narrationScript.trim()) {
@@ -1379,6 +1581,9 @@ async function runDocumentaryJob(params: {
           job.stage = `正在合成「${voiceMeta.label}」配音（${done} / ${total} 段）…`;
           job.progressPct = 11 + Math.round((done / Math.max(1, total)) * 7);
         },
+        onRateLimitWait: (waitSeconds) => {
+          job.stage = `AI 配音触发限流，等待 ${waitSeconds}s 后自动继续…`;
+        },
       });
       if (job.cancelled) return;
 
@@ -1389,16 +1594,22 @@ async function runDocumentaryJob(params: {
 
     let mergedRaw: DocumentarySceneItem[] | null = null;
     if (hasUsableTranscript) {
-      job.stage = `正在复用已识别字幕快速规划纪录片分镜（计划 ${targetSceneCount} 张高清主图）…`;
+      job.stage = `正在复用转录文稿快速规划纪录片分镜（计划 ${targetSceneCount} 张高清主图）…`;
       job.progressPct = useAiVoice ? 20 : 14;
       mergedRaw = await analyzeTranscriptStoryboard(
         ai,
-        transcriptSegments,
+        effectiveTranscriptSegments,
         originalAudioDuration,
         targetSceneCount,
         job.title,
         colorMode,
         imageProvider,
+        {
+          isCancelled: () => job.cancelled,
+          onRateLimitWait: (waitSeconds) => {
+            job.stage = `分镜规划触发限流，等待 ${waitSeconds}s 后自动继续…`;
+          },
+        },
       );
       if (job.cancelled) return;
       job.progressPct = 28;
@@ -1409,62 +1620,67 @@ async function runDocumentaryJob(params: {
       job.stage = `AI 正在倾听选段语音并规划纪录片分镜（共 ${windows.length} 段音频 · 计划 ${targetSceneCount} 张主图）…`;
       job.progressPct = useAiVoice ? 19 : 12;
 
-      const audioSlicePaths: string[] = [];
-      for (let i = 0; i < windows.length; i += 1) {
-        if (job.cancelled) return;
-        const w = windows[i];
-        const slicePath = path.join(job.workDir, `asr_slice_${i}.mp3`);
-        const span = Math.max(0.2, w.end - w.start);
-        await execFileAsync(
-          FFMPEG_PATH,
-          [
-            '-y',
-            '-ss',
-            w.start.toFixed(3),
-            '-t',
-            span.toFixed(3),
-            '-i',
-            processedAudioPath,
-            '-vn',
-            '-ac',
-            '1',
-            '-ar',
-            '16000',
-            '-b:a',
-            '32k',
-            slicePath,
-          ],
-          { maxBuffer: 10 * 1024 * 1024 },
-        );
-        audioSlicePaths.push(slicePath);
-      }
+      const audioSlicePaths = await runWithConcurrency(
+        windows,
+        DOCUMENTARY_AUDIO_SLICE_CONCURRENCY,
+        async (w, i) => {
+          const slicePath = path.join(job.workDir, `asr_slice_${i}.mp3`);
+          const span = Math.max(0.2, w.end - w.start);
+          await execFileAsync(
+            FFMPEG_PATH,
+            [
+              '-y',
+              '-ss',
+              w.start.toFixed(3),
+              '-t',
+              span.toFixed(3),
+              '-i',
+              processedAudioPath,
+              '-vn',
+              '-ac',
+              '1',
+              '-ar',
+              '16000',
+              '-b:a',
+              '32k',
+              slicePath,
+            ],
+            { maxBuffer: 10 * 1024 * 1024 },
+          );
+          return slicePath;
+        },
+        () => job.cancelled,
+      );
 
-      const windowScenes: DocumentarySceneItem[][] = new Array(windows.length);
+      if (job.cancelled) return;
+
       let analyzedWindows = 0;
-      let nextWindowIdx = 0;
-      const analysisWorkers = Math.min(2, windows.length);
-
-      await Promise.all(
-        Array.from({ length: analysisWorkers }, async () => {
-          while (!job.cancelled) {
-            const i = nextWindowIdx;
-            nextWindowIdx += 1;
-            if (i >= windows.length) break;
-            const w = windows[i];
-            windowScenes[i] = await analyzeWindowStoryboard(
-              ai,
-              audioSlicePaths[i],
-              w.start,
-              w.end,
-              w.targetScenes,
-              job.title,
-              colorMode,
-              imageProvider,
-            );
-            analyzedWindows += 1;
-            job.progressPct = Math.min(28, 19 + Math.round((analyzedWindows / windows.length) * 9));
-          }
-        }),
+      const windowScenes = await runWithConcurrency(
+        windows,
+        DOCUMENTARY_ANALYSIS_CONCURRENCY,
+        async (w, i) => {
+          const scenes = await analyzeWindowStoryboard(
+            ai,
+            audioSlicePaths[i],
+            w.start,
+            w.end,
+            w.targetScenes,
+            job.title,
+            colorMode,
+            imageProvider,
+            {
+              isCancelled: () => job.cancelled,
+              onRateLimitWait: (waitSeconds) => {
+                job.stage = `分镜规划触发限流，等待 ${waitSeconds}s 后自动继续（已完成 ${analyzedWindows} / ${windows.length} 段）…`;
+              },
+            },
+          );
+          analyzedWindows += 1;
+          job.progressPct = Math.min(28, 19 + Math.round((analyzedWindows / windows.length) * 9));
+          job.stage = `AI 正在规划纪录片分镜（已完成 ${analyzedWindows} / ${windows.length} 段）…`;
+          return scenes;
+        },
+        () => job.cancelled,
       );
 
       if (job.cancelled) return;
@@ -1518,12 +1734,7 @@ async function runDocumentaryJob(params: {
     let finishedImageCount = 0;
     let lastSceneError: string | undefined;
     const isFreeKolors = providerMeta.modelId === 'Kwai-Kolors/Kolors';
-    const maxConcurrency =
-      isFreeKolors || providerMeta.vendor === 'local'
-        ? 1
-        : providerMeta.vendor === 'hybrid' || providerMeta.vendor === 'siliconflow'
-          ? 2
-          : 3;
+    const maxConcurrency = resolveImageWorkerConcurrency(providerMeta.vendor, isFreeKolors);
     const imageWorkers = Math.min(maxConcurrency, storyboard.length);
 
     let localGpuChain: Promise<void> = Promise.resolve();
@@ -1589,7 +1800,7 @@ async function runDocumentaryJob(params: {
                 retryPrompt: safeRetryPrompt,
                 isCancelled: () => job.cancelled,
                 onRateLimitWait: (waitSeconds) => {
-                  job.stage = `${providerMeta.shortLabel} 触发免费限流，等待 ${waitSeconds}s 后自动继续（已完成 ${finishedImageCount} / ${storyboard.length}）…`;
+                  job.stage = `${providerMeta.shortLabel} 触发限流，等待 ${waitSeconds}s 后自动继续（已完成 ${finishedImageCount} / ${storyboard.length}）…`;
                 },
               },
             );
@@ -1964,13 +2175,14 @@ export async function generateSegmentVideoIntro(params: {
       }
 
       if (!inlineAudioBase64 && transcriptExcerpt.length < 60) {
-        transcriptExcerpt = await transcribeAudioForVoiceover({
+        const transcribed = await transcribeAudioForVoiceover({
           ai,
           processedAudioPath: processedM4a,
           duration: effectiveDuration,
           workDir,
           isCancelled: () => false,
         });
+        transcriptExcerpt = transcribed.narrationText;
       }
     }
 

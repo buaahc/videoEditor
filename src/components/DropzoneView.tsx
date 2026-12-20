@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { AlertTriangle, Film, FolderInput, PlayCircle, Upload, X } from 'lucide-react';
+import { AlertTriangle, Film, FolderInput, History, PlayCircle, Upload, X } from 'lucide-react';
 import {
   formatProjectVideoPath,
   isProjectFileName,
@@ -10,12 +10,15 @@ import {
 import { formatTimecode } from '../lib/timelineMath.ts';
 
 interface DropzoneViewProps {
-  onFileSelected: (file: File) => void;
+  onFileSelected: (file: File, fileHandle?: ProjectFileHandle | null) => void;
+  onTriggerSelectMedia?: (fallbackInput: HTMLInputElement | null) => void;
   onImportProjectFile: (file: File, fileHandle?: ProjectFileHandle | null) => void;
   onTriggerImportProject: () => void;
   onLoadDemo: () => void;
   pendingProject: VoiceBlurProjectFile | null;
   pendingVideoLoadError: string | null;
+  rememberedMediaName?: string | null;
+  onRestoreRememberedMedia?: () => void;
   onCancelPendingProject: () => void;
   isLoading: boolean;
   loadingMessage: string;
@@ -24,11 +27,14 @@ interface DropzoneViewProps {
 
 export function DropzoneView({
   onFileSelected,
+  onTriggerSelectMedia,
   onImportProjectFile,
   onTriggerImportProject,
   onLoadDemo,
   pendingProject,
   pendingVideoLoadError,
+  rememberedMediaName = null,
+  onRestoreRememberedMedia,
   onCancelPendingProject,
   isLoading,
   loadingMessage,
@@ -42,26 +48,34 @@ export function DropzoneView({
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    if (isProjectFileName(file.name)) {
-      const firstItem = e.dataTransfer.items?.[0] as
-        | (DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> })
-        | undefined;
-      if (firstItem && typeof firstItem.getAsFileSystemHandle === 'function') {
-        void firstItem
-          .getAsFileSystemHandle()
-          .then((h) => {
-            const fileHandle =
-              h && h.kind === 'file' ? (h as unknown as ProjectFileHandle) : null;
+    const isProj = isProjectFileName(file.name);
+    const firstItem = e.dataTransfer.items?.[0] as
+      | (DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> })
+      | undefined;
+
+    if (firstItem && typeof firstItem.getAsFileSystemHandle === 'function') {
+      void firstItem
+        .getAsFileSystemHandle()
+        .then((h) => {
+          const fileHandle =
+            h && h.kind === 'file' ? (h as unknown as ProjectFileHandle) : null;
+          if (isProj) {
             onImportProjectFile(file, fileHandle);
-          })
-          .catch(() => {
+          } else {
+            onFileSelected(file, fileHandle);
+          }
+        })
+        .catch(() => {
+          if (isProj) {
             onImportProjectFile(file, null);
-          });
-      } else {
-        onImportProjectFile(file, null);
-      }
+          } else {
+            onFileSelected(file, null);
+          }
+        });
+    } else if (isProj) {
+      onImportProjectFile(file, null);
     } else {
-      onFileSelected(file);
+      onFileSelected(file, null);
     }
   };
 
@@ -182,6 +196,24 @@ export function DropzoneView({
                       </p>
                     </div>
 
+                    {rememberedMediaName && onRestoreRememberedMedia && (
+                      <div className="pt-1 flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          disabled={isLoading}
+                          onClick={onRestoreRememberedMedia}
+                          data-testid="restore-remembered-media"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5" aria-hidden="true" />
+                          一键授权恢复「{rememberedMediaName}」
+                        </button>
+                        <span className="text-[11px] text-emerald-200/85">
+                          本机浏览器已记住该文件位置，无需重新查找或拖拽
+                        </span>
+                      </div>
+                    )}
+
                     <p className="text-xs text-amber-100/90 leading-relaxed">
                       请按上方路径找到{pendingMediaNoun}并直接拖拽到此处，或点击下方「选择原文件继续编辑」；拖入后将自动恢复{' '}
                       <span className="font-semibold text-white">
@@ -261,7 +293,13 @@ export function DropzoneView({
             <button
               type="button"
               disabled={isLoading}
-              onClick={() => inputRef.current?.click()}
+              onClick={() => {
+                if (onTriggerSelectMedia) {
+                  onTriggerSelectMedia(inputRef.current);
+                } else {
+                  inputRef.current?.click();
+                }
+              }}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-sky-500 text-slate-950 text-sm font-semibold hover:bg-sky-400 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Upload className="w-4 h-4" aria-hidden="true" />

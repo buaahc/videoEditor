@@ -477,4 +477,18 @@ test('ensureProjectFileWritePermission handles granted, prompt, denied, and basi
   assert.equal(await ensureProjectFileWritePermission(legacyHandle), true);
 });
 
+test('optional projectFilePath survives .vbproj encode/decode round-trip', () => {
+  const project = serializeProjectFile({
+    probe: SAMPLE_PROBE,
+    regions: [],
+    transcript: [],
+    aspectRatio: '9:16',
+    aspectFit: 'contain',
+    exportSegments: [{ id: 'seg-0', title: '视频0', start: 0, end: 10 }],
+    projectFilePath: 'D:\\历史剪辑\\抗战史_第1集.vbproj',
+  });
+  const decoded = decodeProjectFile(encodeProjectFile(project));
+  assert.equal(decoded.projectFilePath, 'D:\\历史剪辑\\抗战史_第1集.vbproj');
+});
+
 

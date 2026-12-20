@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Download, FilePlus2, FileText, FolderInput, FolderOpen, Save } from 'lucide-react';
 import { formatProjectDisplayName } from '../lib/projectFile.ts';
 import { formatTimecode } from '../lib/timelineMath.ts';
@@ -6,6 +7,7 @@ import type { VideoProbeInfo } from '../lib/types.ts';
 interface TopBarProps {
   probe: VideoProbeInfo | null;
   projectName?: string | null;
+  projectPath?: string;
   regionCount: number;
   exportCount?: number;
   isSavingProject?: boolean;
@@ -13,6 +15,7 @@ interface TopBarProps {
   onImportProject: () => void;
   onExportProject: () => void;
   onSaveProjectAs?: () => void;
+  onUpdateProjectPath?: (nextPath: string) => void;
   onOpenExport: () => void;
   isExporting: boolean;
 }
@@ -20,6 +23,7 @@ interface TopBarProps {
 export function TopBar({
   probe,
   projectName = null,
+  projectPath = '',
   regionCount,
   exportCount = 1,
   isSavingProject = false,
@@ -27,15 +31,47 @@ export function TopBar({
   onImportProject,
   onExportProject,
   onSaveProjectAs,
+  onUpdateProjectPath,
   onOpenExport,
   isExporting,
 }: TopBarProps) {
   const isAudioOnly = probe?.hasVideo === false;
   const displayProjectName = formatProjectDisplayName(projectName);
   const isUnnamedProject = displayProjectName === '未命名';
+  const trimmedProjectPath = projectPath.trim();
+
+  const [isPathPopoverOpen, setIsPathPopoverOpen] = useState(false);
+  const [pathDraft, setPathDraft] = useState(projectPath);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setPathDraft(projectPath);
+  }, [projectPath, projectName]);
+
+  useEffect(() => {
+    if (!isPathPopoverOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setIsPathPopoverOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [isPathPopoverOpen]);
+
+  const badgeTooltip = trimmedProjectPath
+    ? `工程路径：${trimmedProjectPath}\n（点击可修改路径备注；Ctrl+S 保存，Ctrl+Shift+S 另存为）`
+    : isUnnamedProject
+      ? '当前工程：未命名（保存时请选择文件名，Ctrl+S；点击可备注绝对路径）'
+      : `当前工程：${projectName || displayProjectName}\n浏览器安全限制不向网页暴露上层文件夹路径，点击可备注完整路径`;
+
+  const saveDraftPath = () => {
+    onUpdateProjectPath?.(pathDraft.trim());
+    setIsPathPopoverOpen(false);
+  };
 
   return (
-    <header className="h-14 px-6 border-b border-[#242934] bg-[#13161C] flex items-center justify-between gap-6 shrink-0">
+    <header className="h-14 px-6 border-b border-[#242934] bg-[#13161C] flex items-center justify-between gap-6 shrink-0 relative z-30">
       {/* Zone 1: Brand Wordmark */}
       <div className="flex items-center shrink-0">
         <span className="font-display text-base font-semibold tracking-tight text-[#F3F5F8] whitespace-nowrap">
@@ -92,26 +128,101 @@ export function TopBar({
       {/* Zone 3: Project Name + Save/Load + Primary Export Action */}
       <div className="flex items-center gap-2 shrink-0">
         {(probe || !isUnnamedProject) && (
-          <div
-            data-testid="current-project-name"
-            title={
-              isUnnamedProject
-                ? '当前工程：未命名（保存时请选择文件名，Ctrl+S）'
-                : `当前工程：${projectName || displayProjectName}（按 Ctrl+S 保存，Ctrl+Shift+S 另存为）`
-            }
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs max-w-[180px] min-w-0 ${
-              isUnnamedProject
-                ? 'border-dashed border-[#343C4D] bg-[#161921] text-[#94A3B8]'
-                : 'border-sky-500/35 bg-sky-500/10 text-sky-200'
-            }`}
-          >
-            <FileText
-              className={`w-3.5 h-3.5 shrink-0 ${
-                isUnnamedProject ? 'text-[#64748B]' : 'text-sky-400'
+          <div ref={popoverRef} className="relative hidden sm:block">
+            <button
+              type="button"
+              data-testid="current-project-name"
+              title={badgeTooltip}
+              onClick={() => {
+                setPathDraft(projectPath);
+                setIsPathPopoverOpen((prev) => !prev);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs max-w-[180px] min-w-0 transition-colors cursor-pointer ${
+                isUnnamedProject
+                  ? 'border-dashed border-[#343C4D] bg-[#161921] text-[#94A3B8] hover:border-[#4A5568] hover:text-[#E2E8F0]'
+                  : 'border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/15'
               }`}
-              aria-hidden="true"
-            />
-            <span className="truncate font-medium">{displayProjectName}</span>
+            >
+              <FileText
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isUnnamedProject ? 'text-[#64748B]' : 'text-sky-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium">{displayProjectName}</span>
+            </button>
+
+            {isPathPopoverOpen && (
+              <div
+                role="dialog"
+                aria-label="工程路径信息"
+                className="absolute right-0 mt-2 w-80 rounded-xl border border-[#2C3342] bg-[#151820] shadow-2xl p-3.5 z-50 text-left space-y-2.5"
+              >
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-[#F1F5F9]">
+                    当前工程：{projectName || displayProjectName}
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                    {trimmedProjectPath
+                      ? '鼠标悬停工程名或按 Ctrl+S 保存时，将显示下方记录的完整路径：'
+                      : '浏览器安全限制不会向网页暴露电脑的上层文件夹路径；如需一眼区分同名工程，可在此粘贴备注完整路径（会随工程保存）：'}
+                  </p>
+                </div>
+
+                {onUpdateProjectPath ? (
+                  <>
+                    <input
+                      type="text"
+                      value={pathDraft}
+                      onChange={(e) => setPathDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          saveDraftPath();
+                        } else if (e.key === 'Escape') {
+                          setIsPathPopoverOpen(false);
+                        }
+                      }}
+                      placeholder={`例如：D:\\剪辑工程\\${projectName || '我的工程.vbproj'}`}
+                      className="w-full rounded-lg border border-[#2D3546] bg-[#0F1218] px-2.5 py-1.5 text-xs font-mono text-[#E2E8F0] placeholder:text-[#475569] focus:outline-none focus:border-sky-500"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      {trimmedProjectPath && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPathDraft('');
+                            onUpdateProjectPath('');
+                            setIsPathPopoverOpen(false);
+                          }}
+                          className="px-2.5 py-1 text-[11px] rounded-md text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-white/5 cursor-pointer"
+                        >
+                          清除
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsPathPopoverOpen(false)}
+                        className="px-2.5 py-1 text-[11px] rounded-md border border-[#2C3342] text-[#CBD5E1] hover:bg-[#1E2430] cursor-pointer"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={saveDraftPath}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-sky-500 text-slate-950 hover:bg-sky-400 cursor-pointer"
+                      >
+                        保存路径备注
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-[11px] font-mono text-sky-200 break-all bg-[#0F1218] rounded-lg px-2.5 py-1.5 border border-[#242934]">
+                    {trimmedProjectPath || projectName || displayProjectName}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 
