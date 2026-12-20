@@ -239,3 +239,83 @@ export function unlinkRegionFromSlots(
   });
   return changed ? next : [...slots];
 }
+
+function buildDuplicateSlotName(
+  sourceName: string,
+  slots: ReadonlyArray<Pick<RangeSelectionSlot, 'name'>>,
+  fallbackIndex: number,
+): string {
+  const baseRaw = sourceName.trim() || `选段${fallbackIndex + 1}`;
+  // Strip trailing " 副本" or " 副本N" so duplicating a copy produces clean sequential names
+  const base = baseRaw.replace(/\s+副本\d*$/, '').trim() || baseRaw;
+  const existing = new Set(slots.map((s) => s.name));
+  const suffixBase = ' 副本';
+  const trimBase = (suffix: string) => {
+    const maxBaseLen = Math.max(1, 24 - suffix.length);
+    return `${base.slice(0, maxBaseLen)}${suffix}`;
+  };
+
+  let candidate = trimBase(suffixBase);
+  let num = 2;
+  while (existing.has(candidate)) {
+    candidate = trimBase(` 副本${num}`);
+    num += 1;
+  }
+  return candidate;
+}
+
+export function duplicateSelectionSlot(
+  slots: ReadonlyArray<RangeSelectionSlot>,
+  sourceSlotId: string,
+  nextId: string,
+): { slots: RangeSelectionSlot[]; addedId: string | null; duplicatedSlot: RangeSelectionSlot | null } {
+  if (slots.length >= MAX_SELECTION_SLOTS) {
+    return { slots: [...slots], addedId: null, duplicatedSlot: null };
+  }
+  const sourceIndex = slots.findIndex((s) => s.id === sourceSlotId);
+  if (sourceIndex === -1) {
+    return { slots: [...slots], addedId: null, duplicatedSlot: null };
+  }
+  const source = slots[sourceIndex];
+  const duplicatedSlot: RangeSelectionSlot = {
+    id: nextId,
+    name: buildDuplicateSlotName(source.name, slots, sourceIndex),
+    locked: false,
+    start: source.start,
+    end: source.end,
+    targetExportSegmentId: source.targetExportSegmentId,
+    linkedRegionId: null,
+  };
+  const nextSlots = [...slots];
+  nextSlots.splice(sourceIndex + 1, 0, duplicatedSlot);
+  return {
+    slots: nextSlots,
+    addedId: nextId,
+    duplicatedSlot,
+  };
+}
+
+export function reorderSelectionSlots(
+  slots: ReadonlyArray<RangeSelectionSlot>,
+  sourceSlotId: string,
+  targetSlotId: string,
+  position: 'before' | 'after',
+): RangeSelectionSlot[] {
+  if (sourceSlotId === targetSlotId) return [...slots];
+  const fromIndex = slots.findIndex((s) => s.id === sourceSlotId);
+  const toIndex = slots.findIndex((s) => s.id === targetSlotId);
+  if (fromIndex === -1 || toIndex === -1) return [...slots];
+
+  let insertIndex = position === 'before' ? toIndex : toIndex + 1;
+  if (fromIndex < insertIndex) {
+    insertIndex -= 1;
+  }
+  if (insertIndex === fromIndex) {
+    return [...slots];
+  }
+
+  const nextSlots = [...slots];
+  const [moved] = nextSlots.splice(fromIndex, 1);
+  nextSlots.splice(insertIndex, 0, moved);
+  return nextSlots;
+}

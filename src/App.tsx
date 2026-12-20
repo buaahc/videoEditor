@@ -15,10 +15,19 @@ import { TranscriptPanel } from './components/TranscriptPanel.tsx';
 import { VideoIntroModal } from './components/VideoIntroModal.tsx';
 import { VideoMonitor } from './components/VideoMonitor.tsx';
 import {
+  getAttachedAudioContextState,
+  isAudioGraphAttached,
   unlockProcessedAudio,
   useProcessedAudio,
   type RangePlaybackContext,
 } from './hooks/useProcessedAudio.ts';
+import {
+  describePlaybackStall,
+  needsAudioGraphProcessing,
+  needsMediaTimeSeek,
+  shouldFallbackToNativePlayback,
+  type PlaybackStallInfo,
+} from './lib/audioPlayback.ts';
 import {
   buildProjectFileName,
   decodeProjectFile,
@@ -33,9 +42,11 @@ import {
 import {
   appendSelectionSlot,
   createDefaultSelectionSlots,
+  duplicateSelectionSlot,
   isSlotRangeValid,
   MAX_SELECTION_SLOTS,
   removeSelectionSlot,
+  reorderSelectionSlots,
   resolveSlotPlaybackStart,
   resolveSlotTargetSegmentId,
   syncLinkedRegionRange,
@@ -188,8 +199,9 @@ async function fetchImageUrlAsDataUrl(
 const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2MB per chunk (well under 32MB proxy limit)
 
 export default function App() {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoRef = useRef<HTMLMediaElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
+  const pendingResumeRef = useRef<{ time: number; autoPlay: boolean } | null>(null);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const pendingProjectRef = useRef<VoiceBlurProjectFile | null>(null);
@@ -225,6 +237,9 @@ export default function App() {
   const [loadingMessage, setLoadingMessage] = useState('');
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [bypassWebAudio, setBypassWebAudio] = useState(false);
+  const [mediaMountNonce, setMediaMountNonce] = useState(0);
+  const [stallNotice, setStallNotice] = useState<PlaybackStallInfo | null>(null);
 
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [transcribeProgress, setTranscribeProgress] = useState<{
@@ -297,7 +312,15 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [projectNotice]);
 
-  useProcessedAudio(videoRef, videoUrl, regions, previewProcessed, isPlaying, rangePlaybackRef);
+  const { audioBlocked, resumeAudio } = useProcessedAudio(
+    videoRef,
+    videoUrl,
+    regions,
+    previewProcessed,
+    isPlaying,
+    rangePlaybackRef,
+    bypassWebAudio,
+  );
 
   const commitRegions = useCallback(
     (updater: (prev: AudioRegion[]) => AudioRegion[]) => {
@@ -354,6 +377,10 @@ export default function App() {
     setCurrentTime(0);
     setIsPlaying(false);
     setPlaybackError(null);
+    setBypassWebAudio(false);
+    setMediaMountNonce(0);
+    setStallNotice(null);
+    pendingResumeRef.current = null;
     setIsTranscribing(false);
     setTranscribeProgress(null);
     setTranscribeError(null);
@@ -702,12 +729,70 @@ export default function App() {
     [],
   );
 
+  const handleFallbackNativePlayback = useCallback(
+    (autoPlay = true) => {
+      const mediaEl = videoRef.current;
+      const resumeTime = mediaEl ? mediaEl.currentTime : currentTime;
+      pendingResumeRef.current = {
+        time: Number.isFinite(resumeTime) ? resumeTime : 0,
+        autoPlay,
+      };
+      setBypassWebAudio(true);
+      setStallNotice(null);
+      setPlaybackError(null);
+      setMediaMountNonce((n) => n + 1);
+    },
+    [currentTime],
+  );
+
+  const handleRetryProcessedAudio = useCallback(() => {
+    const mediaEl = videoRef.current;
+    const resumeTime = mediaEl ? mediaEl.currentTime : currentTime;
+    const wasPlaying = Boolean(mediaEl && !mediaEl.paused);
+    pendingResumeRef.current = {
+      time: Number.isFinite(resumeTime) ? resumeTime : 0,
+      autoPlay: wasPlaying,
+    };
+    setBypassWebAudio(false);
+    setStallNotice(null);
+    setPlaybackError(null);
+    setMediaMountNonce((n) => n + 1);
+  }, [currentTime]);
+
+  const handleRetryPlayback = useCallback(() => {
+    const mediaEl = videoRef.current;
+    if (!mediaEl) return;
+    setStallNotice(null);
+    setPlaybackError(null);
+    if (mediaEl.muted) {
+      mediaEl.muted = false;
+    }
+    if (mediaEl.volume <= 0) {
+      mediaEl.volume = 1;
+    }
+    if (mediaEl.error || mediaEl.readyState === 0) {
+      mediaEl.load();
+    }
+    mediaEl.play().catch((err) => {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = describePlaybackFailure(err, mediaEl.error);
+      setPlaybackError(msg);
+      setProjectNotice({ kind: 'error', text: msg });
+    });
+  }, [describePlaybackFailure]);
+
   const togglePlay = useCallback(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
     stopRangePlayback();
     if (videoEl.paused) {
-      unlockProcessedAudio(videoEl);
+      if (videoEl.muted) {
+        videoEl.muted = false;
+      }
+      unlockProcessedAudio(
+        videoEl,
+        !bypassWebAudio && needsAudioGraphProcessing(regions, previewProcessed),
+      );
       if (videoEl.error) {
         const msg = describePlaybackFailure(undefined, videoEl.error);
         setPlaybackError(msg);
@@ -732,12 +817,14 @@ export default function App() {
         setProjectNotice({ kind: 'error', text: msg });
         return;
       }
-      if (action.type === 'seek') {
+      if (action.type === 'seek' && needsMediaTimeSeek(videoEl.currentTime, action.targetTime)) {
         videoEl.currentTime = action.targetTime;
         setCurrentTime(action.targetTime);
       }
+      setStallNotice(null);
       setPlaybackError(null);
       videoEl.play().catch((err) => {
+        setStallNotice(null);
         if (err instanceof DOMException && err.name === 'AbortError') return;
         const msg = describePlaybackFailure(err, videoEl.error);
         setPlaybackError(msg);
@@ -746,7 +833,14 @@ export default function App() {
     } else {
       videoEl.pause();
     }
-  }, [describePlaybackFailure, previewProcessed, probe?.duration, regions, stopRangePlayback]);
+  }, [
+    bypassWebAudio,
+    describePlaybackFailure,
+    previewProcessed,
+    probe?.duration,
+    regions,
+    stopRangePlayback,
+  ]);
 
   const stepTime = useCallback(
     (delta: number) => {
@@ -764,7 +858,13 @@ export default function App() {
     ) => {
       const videoEl = videoRef.current;
       if (!videoEl || !probe) return;
-      unlockProcessedAudio(videoEl);
+      if (videoEl.muted) {
+        videoEl.muted = false;
+      }
+      unlockProcessedAudio(
+        videoEl,
+        !bypassWebAudio && needsAudioGraphProcessing(regions, previewProcessed),
+      );
       if (videoEl.error) {
         const msg = describePlaybackFailure(undefined, videoEl.error);
         setPlaybackError(msg);
@@ -812,9 +912,13 @@ export default function App() {
       setIsRangePlaying(true);
       setPlaybackError(null);
       videoEl.playbackRate = playbackRate;
-      videoEl.currentTime = initialTime;
+      if (needsMediaTimeSeek(videoEl.currentTime, initialTime)) {
+        videoEl.currentTime = initialTime;
+      }
       setCurrentTime(initialTime);
+      setStallNotice(null);
       videoEl.play().catch((err) => {
+        setStallNotice(null);
         rangePlaybackRef.current = null;
         setIsRangePlaying(false);
         setPlayingSlotId(null);
@@ -824,7 +928,15 @@ export default function App() {
         setProjectNotice({ kind: 'error', text: msg });
       });
     },
-    [describePlaybackFailure, playbackRate, previewProcessed, probe, regions, stopRangePlayback],
+    [
+      bypassWebAudio,
+      describePlaybackFailure,
+      playbackRate,
+      previewProcessed,
+      probe,
+      regions,
+      stopRangePlayback,
+    ],
   );
 
   useEffect(() => {
@@ -834,18 +946,23 @@ export default function App() {
   }, [playbackRate, videoUrl]);
 
   useEffect(() => {
-    if (!isPlaying || !isRangePlaying) return;
+    if (!isPlaying) return;
     let rafId = 0;
+    let lastCheckedTime = videoRef.current?.currentTime ?? 0;
+    let stalledSinceMs = performance.now();
 
-    const checkRangeEnd = () => {
+    const tickPlayback = () => {
       const videoEl = videoRef.current;
+      if (!videoEl) return;
+
+      const nowMs = performance.now();
+      const nowTime = videoEl.currentTime;
       const range = rangePlaybackRef.current;
-      if (!videoEl || !range) return;
 
       if (
+        range &&
         !videoEl.seeking &&
-        (videoEl.currentTime >= range.end - 0.015 ||
-          (videoEl.ended && videoEl.currentTime >= range.start))
+        (nowTime >= range.end - 0.015 || (videoEl.ended && nowTime >= range.start))
       ) {
         videoEl.pause();
         videoEl.currentTime = range.end;
@@ -855,15 +972,65 @@ export default function App() {
         setPlayingSlotId(null);
         return;
       }
-      setCurrentTime(videoEl.currentTime);
-      rafId = requestAnimationFrame(checkRangeEnd);
+
+      if (Math.abs(nowTime - lastCheckedTime) >= 0.02 || videoEl.seeking) {
+        lastCheckedTime = nowTime;
+        stalledSinceMs = nowMs;
+        setStallNotice((prev) => (prev ? null : prev));
+      } else {
+        const elapsedMs = nowMs - stalledSinceMs;
+        const graphAttached = !bypassWebAudio && isAudioGraphAttached(videoEl);
+        const audioContextState = getAttachedAudioContextState(videoEl);
+        if (
+          shouldFallbackToNativePlayback({
+            isPlaying: true,
+            paused: videoEl.paused,
+            seeking: videoEl.seeking,
+            ended: videoEl.ended,
+            graphAttached,
+            audioContextState,
+            elapsedMs,
+            startTime: lastCheckedTime,
+            currentTime: nowTime,
+          })
+        ) {
+          handleFallbackNativePlayback(true);
+          return;
+        }
+        if (elapsedMs >= 2200 && !videoEl.paused && !videoEl.ended) {
+          let bufferedAheadSeconds = 0;
+          for (let i = 0; i < videoEl.buffered.length; i += 1) {
+            const bStart = videoEl.buffered.start(i);
+            const bEnd = videoEl.buffered.end(i);
+            if (nowTime >= bStart - 0.1 && nowTime <= bEnd) {
+              bufferedAheadSeconds = Math.max(0, bEnd - nowTime);
+              break;
+            }
+          }
+          const nextNotice = describePlaybackStall({
+            readyState: videoEl.readyState,
+            networkState: videoEl.networkState,
+            bufferedAheadSeconds,
+            audioContextState,
+            graphAttached,
+          });
+          setStallNotice((prev) =>
+            prev && prev.kind === nextNotice.kind && prev.message === nextNotice.message
+              ? prev
+              : nextNotice,
+          );
+        }
+      }
+
+      setCurrentTime(nowTime);
+      rafId = requestAnimationFrame(tickPlayback);
     };
 
-    rafId = requestAnimationFrame(checkRangeEnd);
+    rafId = requestAnimationFrame(tickPlayback);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, isRangePlaying]);
+  }, [bypassWebAudio, handleFallbackNativePlayback, isPlaying, isRangePlaying]);
 
   const selectedRegion = useMemo(
     () => regions.find((r) => r.id === selectedRegionId) ?? null,
@@ -1021,6 +1188,29 @@ export default function App() {
     }
     setDraftRange(null);
   }, [activeSlotTab, currentSlots]);
+
+  const handleDuplicateSlot = useCallback(
+    (slotId: string) => {
+      if (activeSlotTab !== 'export' || exportSlots.length >= MAX_SELECTION_SLOTS) return;
+      const nextId = `export-${createId()}`;
+      const res = duplicateSelectionSlot(exportSlots, slotId, nextId);
+      if (!res.addedId || !res.duplicatedSlot) return;
+      setExportSlots(res.slots);
+      setActiveExportSlotId(nextId);
+      syncDraftForSlot(res.duplicatedSlot);
+    },
+    [activeSlotTab, exportSlots, syncDraftForSlot],
+  );
+
+  const handleReorderSlot = useCallback(
+    (sourceSlotId: string, targetSlotId: string, position: 'before' | 'after') => {
+      if (activeSlotTab !== 'export') return;
+      setExportSlots((prev) =>
+        reorderSelectionSlots(prev, sourceSlotId, targetSlotId, position),
+      );
+    },
+    [activeSlotTab],
+  );
 
   const handleRemoveSlot = useCallback(
     (slotId: string) => {
@@ -2748,7 +2938,16 @@ export default function App() {
             <VideoMonitor
               videoRef={videoRef}
               videoUrl={videoUrl}
+              mediaKey={`${videoUrl}-${mediaMountNonce}`}
               isAudioOnly={probe.hasVideo === false}
+              hasAudio={probe.hasAudio}
+              audioBlocked={audioBlocked}
+              bypassWebAudio={bypassWebAudio}
+              stallNotice={stallNotice}
+              onResumeAudio={resumeAudio}
+              onFallbackNativePlayback={() => handleFallbackNativePlayback(true)}
+              onRetryProcessedAudio={handleRetryProcessedAudio}
+              onRetryPlayback={handleRetryPlayback}
               fileName={probe.fileName}
               audioCodec={probe.audioCodec}
               bitrate={probe.bitrate}
@@ -2777,6 +2976,8 @@ export default function App() {
               onToggleSlotLock={handleToggleSlotLock}
               onRenameSlot={handleRenameSlot}
               onAddSlot={handleAddSlot}
+              onDuplicateSlot={handleDuplicateSlot}
+              onReorderSlot={handleReorderSlot}
               onRemoveSlot={handleRemoveSlot}
               onSetSlotInPoint={handleSetSlotInPoint}
               onSetSlotOutPoint={handleSetSlotOutPoint}
@@ -2799,14 +3000,41 @@ export default function App() {
               onMarkSlotRange={handleMarkSlotRange}
               onLoadedMetadata={() => {
                 setPlaybackError(null);
-                if (videoRef.current) {
-                  videoRef.current.playbackRate = playbackRate;
-                  if (videoRef.current.duration > 0) {
+                setStallNotice(null);
+                const mediaEl = videoRef.current;
+                if (mediaEl) {
+                  mediaEl.playbackRate = playbackRate;
+                  if (mediaEl.duration > 0) {
                     setProbe((prev) =>
                       prev && !prev.duration
-                        ? { ...prev, duration: videoRef.current!.duration }
+                        ? { ...prev, duration: mediaEl.duration }
                         : prev,
                     );
+                  }
+                  const pending = pendingResumeRef.current;
+                  if (pending) {
+                    pendingResumeRef.current = null;
+                    const safeTime = Math.max(
+                      0,
+                      Math.min(
+                        Number.isFinite(mediaEl.duration) && mediaEl.duration > 0
+                          ? mediaEl.duration
+                          : pending.time,
+                        pending.time,
+                      ),
+                    );
+                    if (needsMediaTimeSeek(mediaEl.currentTime, safeTime)) {
+                      mediaEl.currentTime = safeTime;
+                    }
+                    setCurrentTime(safeTime);
+                    if (pending.autoPlay) {
+                      mediaEl.play().catch((err) => {
+                        if (err instanceof DOMException && err.name === 'AbortError') return;
+                        const msg = describePlaybackFailure(err, mediaEl.error);
+                        setPlaybackError(msg);
+                        setProjectNotice({ kind: 'error', text: msg });
+                      });
+                    }
                   }
                 }
               }}
@@ -2820,6 +3048,7 @@ export default function App() {
                 if (playing) {
                   setPlaybackError(null);
                 } else {
+                  setStallNotice(null);
                   stopRangePlayback();
                 }
               }}
@@ -2827,6 +3056,7 @@ export default function App() {
                 const msg = describePlaybackFailure(undefined, mediaErr);
                 setPlaybackError(msg);
                 setIsPlaying(false);
+                setStallNotice(null);
                 stopRangePlayback();
               }}
             />

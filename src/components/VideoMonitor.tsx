@@ -1,9 +1,12 @@
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import {
   ArrowRightToLine,
   AudioLines,
   CheckCircle2,
   Clapperboard,
+  Copy,
   Gauge,
+  GripVertical,
   Lock,
   Pause,
   Play,
@@ -15,9 +18,12 @@ import {
   SkipForward,
   Square,
   Unlock,
+  Volume1,
   Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
+import { clampVolume, type PlaybackStallInfo } from '../lib/audioPlayback.ts';
 import {
   findGeneratedDocumentaryForRange,
   resolveDocumentaryCoverForRange,
@@ -50,9 +56,18 @@ import { FrameInput } from './FrameInput.tsx';
 import { TimecodeInput } from './TimecodeInput.tsx';
 
 interface VideoMonitorProps {
-  videoRef: React.RefObject<HTMLVideoElement | null>;
+  videoRef: React.RefObject<HTMLMediaElement | null>;
   videoUrl: string;
+  mediaKey?: string;
   isAudioOnly?: boolean;
+  hasAudio?: boolean;
+  audioBlocked?: boolean;
+  bypassWebAudio?: boolean;
+  stallNotice?: PlaybackStallInfo | null;
+  onResumeAudio?: () => void;
+  onFallbackNativePlayback?: () => void;
+  onRetryProcessedAudio?: () => void;
+  onRetryPlayback?: () => void;
   fileName?: string;
   audioCodec?: string | null;
   bitrate?: number;
@@ -81,6 +96,12 @@ interface VideoMonitorProps {
   onToggleSlotLock: (slotId: string) => void;
   onRenameSlot: (slotId: string, name: string) => void;
   onAddSlot: () => void;
+  onDuplicateSlot: (slotId: string) => void;
+  onReorderSlot: (
+    sourceSlotId: string,
+    targetSlotId: string,
+    position: 'before' | 'after',
+  ) => void;
   onRemoveSlot: (slotId: string) => void;
   onSetSlotInPoint: (slotId: string) => void;
   onSetSlotOutPoint: (slotId: string) => void;
@@ -120,7 +141,16 @@ const ACTIVE_LABELS: Record<EditMode, string> = {
 export function VideoMonitor({
   videoRef,
   videoUrl,
+  mediaKey = '',
   isAudioOnly = false,
+  hasAudio = true,
+  audioBlocked = false,
+  bypassWebAudio = false,
+  stallNotice = null,
+  onResumeAudio,
+  onFallbackNativePlayback,
+  onRetryProcessedAudio,
+  onRetryPlayback,
   fileName,
   audioCodec,
   bitrate,
@@ -149,6 +179,8 @@ export function VideoMonitor({
   onToggleSlotLock,
   onRenameSlot,
   onAddSlot,
+  onDuplicateSlot,
+  onReorderSlot,
   onRemoveSlot,
   onSetSlotInPoint,
   onSetSlotOutPoint,
@@ -177,6 +209,87 @@ export function VideoMonitor({
   const activeRegion = getActiveRegionAtTime(currentTime, regions);
   const progressPct = duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
   const bitrateKbps = bitrate && bitrate > 0 ? Math.round(bitrate / 1000) : null;
+  const slotsContainerRef = useRef<HTMLDivElement | null>(null);
+  const [draggingSlotId, setDraggingSlotId] = useState<string | null>(null);
+  const draggingSlotIdRef = useRef<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    slotId: string;
+    position: 'before' | 'after';
+  } | null>(null);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
+
+  const handleToggleMute = () => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    const nextMuted = !videoEl.muted && videoEl.volume > 0;
+    videoEl.muted = nextMuted;
+    if (!nextMuted && videoEl.volume <= 0) {
+      videoEl.volume = 1;
+      setVolume(1);
+    }
+    setIsMuted(nextMuted);
+    if (!nextMuted) {
+      onResumeAudio?.();
+    }
+  };
+
+  const handleChangeVolume = (raw: number) => {
+    const next = clampVolume(raw);
+    const videoEl = videoRef.current;
+    if (videoEl) {
+      videoEl.volume = next;
+      videoEl.muted = next === 0;
+    }
+    setVolume(next);
+    setIsMuted(next === 0);
+    if (next > 0) {
+      onResumeAudio?.();
+    }
+  };
+
+  const canReorderSlots = activeSlotTab === 'export' && selectionSlots.length > 1;
+
+  const clearDragState = () => {
+    draggingSlotIdRef.current = null;
+    setDraggingSlotId(null);
+    setDropIndicator(null);
+  };
+
+  useEffect(() => {
+    clearDragState();
+  }, [activeSlotTab]);
+
+  const startSlotDrag = (e: DragEvent<HTMLElement>, slotId: string, cardEl?: HTMLElement | null) => {
+    if (!canReorderSlots) {
+      e.preventDefault();
+      return;
+    }
+    draggingSlotIdRef.current = slotId;
+    setDraggingSlotId(slotId);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', slotId);
+    if (cardEl && typeof e.dataTransfer.setDragImage === 'function') {
+      const rect = cardEl.getBoundingClientRect();
+      e.dataTransfer.setDragImage(cardEl, Math.min(48, rect.width / 2), rect.height / 2);
+    }
+  };
+
+  const resolveDraggedSlotId = (e: DragEvent<HTMLElement>): string | null => {
+    return draggingSlotIdRef.current || e.dataTransfer.getData('text/plain') || null;
+  };
+
+  const maybeAutoScrollSlots = (clientY: number) => {
+    const container = slotsContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const edgeThreshold = 28;
+    if (clientY < rect.top + edgeThreshold) {
+      container.scrollTop -= 10;
+    } else if (clientY > rect.bottom - edgeThreshold) {
+      container.scrollTop += 10;
+    }
+  };
 
   return (
     <section
@@ -186,27 +299,57 @@ export function VideoMonitor({
       {/* Video Frame / Audio Studio Canvas */}
       <div className="flex-1 min-h-[104px] p-2.5 flex items-center justify-center relative overflow-hidden">
         <div className="relative w-full h-full max-h-full flex items-center justify-center bg-[#090A0D] rounded-lg border border-[#212631] overflow-hidden">
-          <video
-            ref={videoRef}
-            src={videoUrl}
-            playsInline
-            onClick={onTogglePlay}
-            onLoadedMetadata={onLoadedMetadata}
-            onTimeUpdate={onTimeUpdate}
-            onPlay={() => onPlayStateChange(true)}
-            onPause={() => onPlayStateChange(false)}
-            onEnded={() => onPlayStateChange(false)}
-            onError={(e) => onMediaError?.(e.currentTarget.error)}
-            className={isAudioOnly ? 'sr-only' : 'max-w-full max-h-full object-contain cursor-pointer'}
-          />
+          {isAudioOnly ? (
+            <audio
+              key={mediaKey || videoUrl}
+              ref={videoRef as React.RefObject<HTMLAudioElement | null>}
+              src={videoUrl}
+              preload="metadata"
+              onLoadedMetadata={onLoadedMetadata}
+              onTimeUpdate={onTimeUpdate}
+              onPlay={() => onPlayStateChange(true)}
+              onPlaying={() => onPlayStateChange(true)}
+              onPause={() => onPlayStateChange(false)}
+              onEnded={() => onPlayStateChange(false)}
+              onVolumeChange={(e) => {
+                const el = e.currentTarget;
+                setVolume(clampVolume(el.volume));
+                setIsMuted(el.muted || el.volume === 0);
+              }}
+              onError={(e) => onMediaError?.(e.currentTarget.error)}
+              className="hidden"
+            />
+          ) : (
+            <video
+              key={mediaKey || videoUrl}
+              ref={videoRef as React.RefObject<HTMLVideoElement | null>}
+              src={videoUrl}
+              preload="metadata"
+              playsInline
+              onClick={onTogglePlay}
+              onLoadedMetadata={onLoadedMetadata}
+              onTimeUpdate={onTimeUpdate}
+              onPlay={() => onPlayStateChange(true)}
+              onPlaying={() => onPlayStateChange(true)}
+              onPause={() => onPlayStateChange(false)}
+              onEnded={() => onPlayStateChange(false)}
+              onVolumeChange={(e) => {
+                const el = e.currentTarget;
+                setVolume(clampVolume(el.volume));
+                setIsMuted(el.muted || el.volume === 0);
+              }}
+              onError={(e) => onMediaError?.(e.currentTarget.error)}
+              className="max-w-full max-h-full object-contain cursor-pointer"
+            />
+          )}
 
           {isAudioOnly && (
             <div
               data-testid="audio-monitor-stage"
               onClick={(e) => {
-                if (e.target === e.currentTarget) {
-                  onTogglePlay();
-                }
+                const target = e.target as HTMLElement | null;
+                if (target?.closest('button, input, select, a')) return;
+                onTogglePlay();
               }}
               className="w-full h-full flex flex-col items-center justify-center gap-2.5 px-5 py-2 bg-[radial-gradient(circle_at_50%_35%,rgba(56,189,248,0.12),rgba(9,10,13,0.96)_68%)] cursor-pointer"
             >
@@ -304,6 +447,99 @@ export function VideoMonitor({
         </div>
       )}
 
+      {!hasAudio && !playbackError && (
+        <div
+          role="status"
+          data-testid="no-audio-banner"
+          className="mx-3 mb-1.5 px-3 py-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-200 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span>当前导入的文件不包含音轨，播放时没有声音。</span>
+        </div>
+      )}
+
+      {hasAudio && audioBlocked && !playbackError && (
+        <div
+          role="alert"
+          data-testid="audio-blocked-banner"
+          className="mx-3 mb-1.5 px-3 py-1.5 rounded-md border border-amber-500/45 bg-amber-500/15 text-[11px] text-amber-100 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span>浏览器暂时拦截了音频输出，请点击恢复或切换原声直连播放。</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onResumeAudio && (
+              <button
+                type="button"
+                onClick={onResumeAudio}
+                className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 whitespace-nowrap cursor-pointer"
+              >
+                恢复声音
+              </button>
+            )}
+            {onFallbackNativePlayback && (
+              <button
+                type="button"
+                onClick={onFallbackNativePlayback}
+                className="px-2 py-0.5 rounded border border-amber-300/55 bg-amber-500/20 text-amber-100 font-medium hover:bg-amber-500/30 whitespace-nowrap cursor-pointer"
+              >
+                原声直连播放
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {hasAudio && bypassWebAudio && !audioBlocked && !playbackError && (
+        <div
+          role="status"
+          data-testid="native-fallback-banner"
+          className="mx-3 mb-1.5 px-3 py-1.5 rounded-md border border-sky-500/40 bg-sky-500/12 text-[11px] text-sky-100 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span>已自动切换为原声直连播放（不影响导出的模糊/剪除效果）。</span>
+          {onRetryProcessedAudio && (
+            <button
+              type="button"
+              onClick={onRetryProcessedAudio}
+              className="px-2 py-0.5 rounded border border-sky-400/55 bg-sky-500/20 text-sky-100 font-medium hover:bg-sky-500/30 whitespace-nowrap cursor-pointer"
+            >
+              重试模糊试听
+            </button>
+          )}
+        </div>
+      )}
+
+      {stallNotice && isPlaying && !playbackError && !audioBlocked && (
+        <div
+          role={stallNotice.kind === 'loading' ? 'status' : 'alert'}
+          data-testid="playback-stall-banner"
+          className={`mx-3 mb-1.5 px-3 py-1.5 rounded-md border text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0 ${
+            stallNotice.kind === 'loading'
+              ? 'border-slate-500/40 bg-slate-500/12 text-slate-200'
+              : 'border-amber-500/45 bg-amber-500/15 text-amber-100'
+          }`}
+        >
+          <span>{stallNotice.message}</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onRetryPlayback && (
+              <button
+                type="button"
+                onClick={onRetryPlayback}
+                className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 whitespace-nowrap cursor-pointer"
+              >
+                重试播放
+              </button>
+            )}
+            {onFallbackNativePlayback && !bypassWebAudio && stallNotice.kind !== 'loading' && (
+              <button
+                type="button"
+                onClick={onFallbackNativePlayback}
+                className="px-2 py-0.5 rounded border border-amber-300/55 bg-amber-500/20 text-amber-100 font-medium hover:bg-amber-500/30 whitespace-nowrap cursor-pointer"
+              >
+                原声直连播放
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Transport & Multi-Slot Manual Range Controls */}
       <div className="px-4 py-2 border-t border-[#202530] bg-[#13161D] flex flex-col gap-2 shrink-0 min-h-0 max-h-[68%]">
         {/* Row 1: Playback controls + Timecode + A/B Preview */}
@@ -364,6 +600,42 @@ export function VideoMonitor({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <div
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition-colors ${
+                isMuted || volume === 0
+                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
+                  : 'bg-[#0F1115] border-[#242934] text-[#CBD5E1]'
+              }`}
+              title="预览音量 / 静音开关"
+            >
+              <button
+                type="button"
+                data-testid="volume-mute-btn"
+                aria-label={isMuted || volume === 0 ? '取消静音' : '静音'}
+                aria-pressed={isMuted || volume === 0}
+                onClick={handleToggleMute}
+                className="text-current hover:text-white transition-colors cursor-pointer shrink-0"
+              >
+                {isMuted || volume === 0 ? (
+                  <VolumeX className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+                ) : volume < 0.5 ? (
+                  <Volume1 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
+                )}
+              </button>
+              <input
+                type="range"
+                aria-label="预览音量"
+                min={0}
+                max={1}
+                step={0.05}
+                value={isMuted ? 0 : volume}
+                onChange={(e) => handleChangeVolume(Number(e.target.value))}
+                className="w-14 accent-sky-400 cursor-pointer"
+              />
+            </div>
+
             <label
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition-colors ${
                 playbackRate !== 1
@@ -488,6 +760,7 @@ export function VideoMonitor({
           </div>
 
           <div
+            ref={slotsContainerRef}
             id="slot-tabpanel"
             role="tabpanel"
             aria-labelledby={
@@ -495,6 +768,27 @@ export function VideoMonitor({
             }
             data-testid="selection-slots-list"
             data-slot-tab={activeSlotTab}
+            onDragOver={(e) => {
+              if (!canReorderSlots) return;
+              const draggedId = resolveDraggedSlotId(e);
+              if (!draggedId) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              maybeAutoScrollSlots(e.clientY);
+              if (e.target === e.currentTarget && selectionSlots.length > 0) {
+                const lastSlot = selectionSlots[selectionSlots.length - 1];
+                setDropIndicator({ slotId: lastSlot.id, position: 'after' });
+              }
+            }}
+            onDrop={(e) => {
+              if (!canReorderSlots) return;
+              const draggedId = resolveDraggedSlotId(e);
+              if (draggedId && dropIndicator) {
+                e.preventDefault();
+                onReorderSlot(draggedId, dropIndicator.slotId, dropIndicator.position);
+              }
+              clearDragState();
+            }}
             className="flex-1 min-h-0 max-h-[184px] overflow-y-auto pr-1 pb-3 space-y-1.5"
           >
             {selectionSlots.map((slot, idx) => {
@@ -503,6 +797,15 @@ export function VideoMonitor({
               const hasValidRange = isSlotRangeValid(slot);
               const isThisSlotPlaying = isRangePlaying && playingSlotId === slot.id;
               const resolvedTargetId = resolveSlotTargetSegmentId(slot, idx, exportSegments);
+              const isBeingDragged = draggingSlotId === slot.id;
+              const isDropBefore =
+                dropIndicator?.slotId === slot.id &&
+                dropIndicator.position === 'before' &&
+                draggingSlotId !== slot.id;
+              const isDropAfter =
+                dropIndicator?.slotId === slot.id &&
+                dropIndicator.position === 'after' &&
+                draggingSlotId !== slot.id;
               const linkedRegion =
                 activeSlotTab === 'process' && slot.linkedRegionId
                   ? regions.find((r) => r.id === slot.linkedRegionId) ?? null
@@ -538,10 +841,64 @@ export function VideoMonitor({
                 <div
                   key={slot.id}
                   data-testid={`selection-slot-${idx}`}
+                  data-slot-id={slot.id}
                   data-locked={slot.locked ? 'true' : 'false'}
                   data-doc-status={generatedDoc ? 'generated' : 'idle'}
+                  draggable={canReorderSlots}
+                  onDragStart={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (
+                      target &&
+                      !target.closest('[data-drag-handle="true"]') &&
+                      target.closest('input, select, button, textarea, a')
+                    ) {
+                      e.preventDefault();
+                      return;
+                    }
+                    startSlotDrag(e, slot.id, e.currentTarget);
+                  }}
+                  onDragOver={(e) => {
+                    if (!canReorderSlots) return;
+                    const draggedId = resolveDraggedSlotId(e);
+                    if (!draggedId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    maybeAutoScrollSlots(e.clientY);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const position: 'before' | 'after' =
+                      e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    if (
+                      dropIndicator?.slotId !== slot.id ||
+                      dropIndicator.position !== position
+                    ) {
+                      setDropIndicator({ slotId: slot.id, position });
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    const related = e.relatedTarget as Node | null;
+                    if (!e.currentTarget.contains(related)) {
+                      setDropIndicator((prev) => (prev?.slotId === slot.id ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canReorderSlots) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const draggedId = resolveDraggedSlotId(e);
+                    if (draggedId && draggedId !== slot.id) {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const position: 'before' | 'after' =
+                        e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      onReorderSlot(draggedId, slot.id, position);
+                    }
+                    clearDragState();
+                  }}
+                  onDragEnd={clearDragState}
                   onClick={() => onSelectSlot(slot.id)}
-                  className={`flex flex-col gap-1.5 px-2.5 py-2 rounded-md border transition-colors ${
+                  className={`relative flex flex-col gap-1.5 px-2.5 py-2 rounded-md border transition-colors ${
+                    isBeingDragged ? 'opacity-45 border-dashed border-sky-400' : ''
+                  } ${
                     isActive
                       ? activeSlotTab === 'export'
                         ? 'border-sky-500/55 bg-[#161D2A]'
@@ -549,9 +906,56 @@ export function VideoMonitor({
                       : 'border-[#212734] bg-[#10131A] hover:border-[#2C3446]'
                   }`}
                 >
-                  {/* Row 1: Lock + Name on left; Play + Replay + Tab Actions + Delete on right */}
+                  {isDropBefore && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-[4px] left-1 right-1 h-[2px] rounded-full bg-sky-400 z-10"
+                    />
+                  )}
+                  {isDropAfter && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -bottom-[4px] left-1 right-1 h-[2px] rounded-full bg-sky-400 z-10"
+                    />
+                  )}
+                  {/* Row 1: Drag Handle + Lock + Name on left; Play + Replay + Tab Actions + Duplicate + Delete on right */}
                   <div className="flex items-center justify-between gap-2 min-w-0">
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      {canReorderSlots && (
+                        <button
+                          type="button"
+                          draggable
+                          data-drag-handle="true"
+                          data-testid={`slot-${idx}-drag-handle`}
+                          aria-label={`拖拽调整选段 ${slotNum} 顺序`}
+                          title="按住上下拖拽调整顺序（也可按键盘 ↑ / ↓ 移动）"
+                          onClick={(e) => e.stopPropagation()}
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            const cardEl = e.currentTarget.closest(
+                              '[data-slot-id]',
+                            ) as HTMLElement | null;
+                            startSlotDrag(e, slot.id, cardEl);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowUp' && idx > 0) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onReorderSlot(slot.id, selectionSlots[idx - 1].id, 'before');
+                            } else if (
+                              e.key === 'ArrowDown' &&
+                              idx < selectionSlots.length - 1
+                            ) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onReorderSlot(slot.id, selectionSlots[idx + 1].id, 'after');
+                            }
+                          }}
+                          className="p-0.5 rounded text-[#6E7B91] hover:text-sky-300 hover:bg-[#1E2634] transition-colors shrink-0 cursor-grab active:cursor-grabbing"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={slot.locked ? `解锁选段 ${slotNum}` : `锁定选段 ${slotNum}`}
@@ -790,6 +1194,27 @@ export function VideoMonitor({
                             {hasValidRange || linkedRegion ? '剪除' : '标剪除'}
                           </button>
                         </>
+                      )}
+
+                      {activeSlotTab === 'export' && (
+                        <button
+                          type="button"
+                          disabled={selectionSlots.length >= MAX_SELECTION_SLOTS}
+                          data-testid={`slot-${idx}-duplicate-btn`}
+                          aria-label={`复制选段 ${slotNum}`}
+                          title={
+                            selectionSlots.length >= MAX_SELECTION_SLOTS
+                              ? `最多支持 ${MAX_SELECTION_SLOTS} 个导出分段选区`
+                              : `复制选段 ${slotNum}（保留当前起止时间）`
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDuplicateSlot(slot.id);
+                          }}
+                          className="p-1 rounded text-[#8894A8] hover:text-sky-300 hover:bg-sky-500/10 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-[#8894A8] disabled:hover:bg-transparent shrink-0"
+                        >
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
                       )}
 
                       {selectionSlots.length > 1 && (

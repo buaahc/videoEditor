@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   appendSelectionSlot,
   createDefaultSelectionSlots,
+  duplicateSelectionSlot,
   isSlotRangeValid,
   MAX_SELECTION_SLOTS,
   removeSelectionSlot,
+  reorderSelectionSlots,
   resolveSlotPlaybackStart,
   resolveSlotTargetSegmentId,
   syncLinkedRegionRange,
@@ -216,4 +218,78 @@ test('syncProcessSlotFromRegion and unlinkRegionFromSlots keep slot links clean'
 
   const unlinked = unlinkRegionFromSlots(synced, 'reg-1');
   assert.equal(unlinked[0].linkedRegionId, null);
+});
+
+test('duplicateSelectionSlot clones range right after source with unique name and unlocked state', () => {
+  let slots = createDefaultSelectionSlots(2, 'export');
+  slots = updateSlotById(slots, 'export-1', {
+    name: '开场片段',
+    start: 1.5,
+    end: 5.2,
+    locked: true,
+    targetExportSegmentId: 'seg-0',
+    linkedRegionId: 'reg-old',
+  });
+
+  const dup1 = duplicateSelectionSlot(slots, 'export-1', 'export-dup-1');
+  assert.equal(dup1.addedId, 'export-dup-1');
+  assert.equal(dup1.slots.length, 3);
+  assert.deepEqual(dup1.slots[1], {
+    id: 'export-dup-1',
+    name: '开场片段 副本',
+    locked: false,
+    start: 1.5,
+    end: 5.2,
+    targetExportSegmentId: 'seg-0',
+    linkedRegionId: null,
+  });
+  assert.equal(dup1.slots[2].id, 'export-2');
+
+  // Duplicating again (even from the copy) yields sequential suffix cleanly
+  const dup2 = duplicateSelectionSlot(dup1.slots, 'export-dup-1', 'export-dup-2');
+  assert.equal(dup2.slots[2].name, '开场片段 副本2');
+
+  // Respects MAX_SELECTION_SLOTS cap
+  const maxed = createDefaultSelectionSlots(MAX_SELECTION_SLOTS, 'export');
+  const blocked = duplicateSelectionSlot(maxed, 'export-1', 'overflow');
+  assert.equal(blocked.addedId, null);
+  assert.equal(blocked.slots.length, MAX_SELECTION_SLOTS);
+});
+
+test('reorderSelectionSlots moves slots cleanly before or after any target position', () => {
+  const slots = createDefaultSelectionSlots(5, 'export');
+
+  // Move 分段1 (index 0) below 分段5 (index 4)
+  const movedDown = reorderSelectionSlots(slots, 'export-1', 'export-5', 'after');
+  assert.deepEqual(
+    movedDown.map((s) => s.name),
+    ['选段2', '选段3', '选段4', '选段5', '选段1'],
+  );
+
+  // Move 分段1 (now index 4) above 分段3 (index 1)
+  const movedUp = reorderSelectionSlots(movedDown, 'export-1', 'export-3', 'before');
+  assert.deepEqual(
+    movedUp.map((s) => s.name),
+    ['选段2', '选段1', '选段3', '选段4', '选段5'],
+  );
+
+  // Dropping onto self or equivalent adjacent slot is a no-op
+  const same = reorderSelectionSlots(slots, 'export-1', 'export-1', 'after');
+  assert.deepEqual(
+    same.map((s) => s.id),
+    slots.map((s) => s.id),
+  );
+  const adjacentNoOp = reorderSelectionSlots(slots, 'export-1', 'export-2', 'before');
+  assert.deepEqual(
+    adjacentNoOp.map((s) => s.id),
+    slots.map((s) => s.id),
+  );
+
+  // Moving locked slots still reorders without altering lock state or times
+  const withLocked = updateSlotById(slots, 'export-1', { locked: true, start: 0.5, end: 2.5 });
+  const reorderedLocked = reorderSelectionSlots(withLocked, 'export-1', 'export-5', 'after');
+  assert.equal(reorderedLocked[4].id, 'export-1');
+  assert.equal(reorderedLocked[4].locked, true);
+  assert.equal(reorderedLocked[4].start, 0.5);
+  assert.equal(reorderedLocked[4].end, 2.5);
 });
