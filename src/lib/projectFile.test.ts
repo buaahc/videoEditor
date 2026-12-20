@@ -5,6 +5,8 @@ import {
   buildProjectFileName,
   decodeProjectFile,
   encodeProjectFile,
+  ensureProjectFileWritePermission,
+  formatProjectDisplayName,
   formatProjectVideoPath,
   isProjectFileName,
   isSaveProjectAsShortcut,
@@ -429,6 +431,50 @@ test('isSaveProjectAsShortcut matches Ctrl+Shift+S and Cmd+Shift+S only', () => 
     isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, code: 'KeyA', key: 'A' }),
     false,
   );
+});
+
+test('formatProjectDisplayName strips .vbproj extension and falls back to 未命名', () => {
+  assert.equal(formatProjectDisplayName(null), '未命名');
+  assert.equal(formatProjectDisplayName(undefined), '未命名');
+  assert.equal(formatProjectDisplayName(''), '未命名');
+  assert.equal(formatProjectDisplayName('   '), '未命名');
+  assert.equal(formatProjectDisplayName('.vbproj'), '未命名');
+  assert.equal(formatProjectDisplayName('历史档案_第1集.vbproj'), '历史档案_第1集');
+  assert.equal(formatProjectDisplayName('my_project.VBPROJ'), 'my_project');
+  assert.equal(formatProjectDisplayName('  抗战史_剪辑  '), '抗战史_剪辑');
+});
+
+test('ensureProjectFileWritePermission handles granted, prompt, denied, and basic handles', async () => {
+  const noopWritable = async () => ({ write: async () => {}, close: async () => {} });
+
+  let requested = 0;
+  const alreadyGranted = {
+    createWritable: noopWritable,
+    queryPermission: async () => 'granted' as PermissionState,
+    requestPermission: async () => {
+      requested += 1;
+      return 'granted' as PermissionState;
+    },
+  };
+  assert.equal(await ensureProjectFileWritePermission(alreadyGranted), true);
+  assert.equal(requested, 0);
+
+  const promptThenGranted = {
+    createWritable: noopWritable,
+    queryPermission: async () => 'prompt' as PermissionState,
+    requestPermission: async () => 'granted' as PermissionState,
+  };
+  assert.equal(await ensureProjectFileWritePermission(promptThenGranted), true);
+
+  const promptThenDenied = {
+    createWritable: noopWritable,
+    queryPermission: async () => 'prompt' as PermissionState,
+    requestPermission: async () => 'denied' as PermissionState,
+  };
+  assert.equal(await ensureProjectFileWritePermission(promptThenDenied), false);
+
+  const legacyHandle = { createWritable: noopWritable };
+  assert.equal(await ensureProjectFileWritePermission(legacyHandle), true);
 });
 
 

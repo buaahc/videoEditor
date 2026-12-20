@@ -4,13 +4,14 @@ import {
   formatProjectVideoPath,
   isProjectFileName,
   PROJECT_FILE_EXTENSION,
+  type ProjectFileHandle,
   type VoiceBlurProjectFile,
 } from '../lib/projectFile.ts';
 import { formatTimecode } from '../lib/timelineMath.ts';
 
 interface DropzoneViewProps {
   onFileSelected: (file: File) => void;
-  onImportProjectFile: (file: File) => void;
+  onImportProjectFile: (file: File, fileHandle?: ProjectFileHandle | null) => void;
   onTriggerImportProject: () => void;
   onLoadDemo: () => void;
   pendingProject: VoiceBlurProjectFile | null;
@@ -42,7 +43,23 @@ export function DropzoneView({
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
     if (isProjectFileName(file.name)) {
-      onImportProjectFile(file);
+      const firstItem = e.dataTransfer.items?.[0] as
+        | (DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> })
+        | undefined;
+      if (firstItem && typeof firstItem.getAsFileSystemHandle === 'function') {
+        void firstItem
+          .getAsFileSystemHandle()
+          .then((h) => {
+            const fileHandle =
+              h && h.kind === 'file' ? (h as unknown as ProjectFileHandle) : null;
+            onImportProjectFile(file, fileHandle);
+          })
+          .catch(() => {
+            onImportProjectFile(file, null);
+          });
+      } else {
+        onImportProjectFile(file, null);
+      }
     } else {
       onFileSelected(file);
     }

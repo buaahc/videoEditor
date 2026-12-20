@@ -32,13 +32,16 @@ import {
   buildProjectFileName,
   decodeProjectFile,
   encodeProjectFile,
+  ensureProjectFileWritePermission,
   formatProjectVideoPath,
   isProjectFileName,
   isSaveProjectAsShortcut,
   isSaveProjectShortcut,
+  normalizeProjectFileName,
   PROJECT_FILE_EXTENSION,
   reconcileProjectForDuration,
   serializeProjectFile,
+  type ProjectFileHandle,
   type VoiceBlurProjectFile,
 } from './lib/projectFile.ts';
 import {
@@ -207,13 +210,7 @@ export default function App() {
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const pendingProjectRef = useRef<VoiceBlurProjectFile | null>(null);
-  const savedProjectHandleRef = useRef<{
-    name?: string;
-    createWritable: () => Promise<{
-      write: (data: Blob) => Promise<void>;
-      close: () => Promise<void>;
-    }>;
-  } | null>(null);
+  const savedProjectHandleRef = useRef<ProjectFileHandle | null>(null);
   const isSavingProjectRef = useRef(false);
 
   const [probe, setProbe] = useState<VideoProbeInfo | null>(null);
@@ -304,6 +301,7 @@ export default function App() {
   const [introModalSegmentId, setIntroModalSegmentId] = useState<string | null>(null);
 
   // Project save/load state
+  const [currentProjectName, setCurrentProjectName] = useState<string | null>(null);
   const [pendingProject, setPendingProject] = useState<VoiceBlurProjectFile | null>(null);
   const [pendingVideoLoadError, setPendingVideoLoadError] = useState<string | null>(null);
   const [isSavingProject, setIsSavingProject] = useState(false);
@@ -360,7 +358,8 @@ export default function App() {
     setPlayingSlotId(null);
   }, []);
 
-  const resetProjectState = useCallback(() => {
+  const resetProjectState = useCallback(
+    (options?: { preserveProjectName?: boolean; preserveProjectHandle?: boolean }) => {
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
@@ -424,7 +423,12 @@ export default function App() {
     setIntroBusySegmentId(null);
     setIntroError(null);
     setIntroModalSegmentId(null);
-    savedProjectHandleRef.current = null;
+    if (!options?.preserveProjectHandle) {
+      savedProjectHandleRef.current = null;
+    }
+    if (!options?.preserveProjectName) {
+      setCurrentProjectName(null);
+    }
   }, []);
 
   const rehydrateSegmentCovers = useCallback(async (segments: SplitSegmentInput[]) => {
@@ -520,7 +524,11 @@ export default function App() {
       setIsLoadingMedia(true);
       setLoadingMessage('正在加载示例视频并解析音频波形…');
       setMediaError(null);
-      resetProjectState();
+      const keepProject = Boolean(projectToApply ?? pendingProjectRef.current);
+      resetProjectState({
+        preserveProjectName: keepProject,
+        preserveProjectHandle: keepProject,
+      });
 
       try {
         const res = await fetch('/api/media/probe-demo', { method: 'POST' });
@@ -581,7 +589,11 @@ export default function App() {
       setMediaError(null);
       setProbe(null);
       setVideoUrl(null);
-      resetProjectState();
+      const keepProject = Boolean(pendingProjectRef.current);
+      resetProjectState({
+        preserveProjectName: keepProject,
+        preserveProjectHandle: keepProject,
+      });
 
       const localUrl = URL.createObjectURL(file);
       objectUrlRef.current = localUrl;
@@ -2549,6 +2561,7 @@ export default function App() {
   );
 
   const handleProjectSaved = useCallback((result: SaveProjectResultInfo) => {
+    setCurrentProjectName(result.fileName);
     setProjectNotice({
       kind: 'success',
       text: `已保存工程文件「${result.fileName}」（下次可导入继续编辑）`,
@@ -2560,15 +2573,10 @@ export default function App() {
       if (!probe || isSavingProjectRef.current) return;
       const existingHandle = savedProjectHandleRef.current;
       const defaultFileName =
-        existingHandle?.name || buildProjectFileName(probe.fileName);
-
-      type SaveFileHandle = {
-        name?: string;
-        createWritable: () => Promise<{
-          write: (data: Blob) => Promise<void>;
-          close: () => Promise<void>;
-        }>;
-      };
+        existingHandle?.name ||
+        (currentProjectName
+          ? normalizeProjectFileName(currentProjectName, probe.fileName)
+          : buildProjectFileName(probe.fileName));
 
       type SavePickerWindow = Window & {
         showSaveFilePicker?: (options?: {
@@ -2577,13 +2585,17 @@ export default function App() {
             description?: string;
             accept: Record<string, string[]>;
           }>;
-        }) => Promise<SaveFileHandle>;
+        }) => Promise<ProjectFileHandle>;
       };
 
       if (!saveAs && existingHandle) {
         isSavingProjectRef.current = true;
         setIsSavingProject(true);
         try {
+          const permitted = await ensureProjectFileWritePermission(existingHandle);
+          if (!permitted) {
+            throw new Error('未获得原工程文件写入权限');
+          }
           const encodedContent = await buildSerializedProjectJson();
           const writable = await existingHandle.createWritable();
           await writable.write(
@@ -2628,12 +2640,14 @@ export default function App() {
           );
           await writable.close();
           savedProjectHandleRef.current = fileHandle;
+          const savedName = fileHandle.name || defaultFileName;
+          setCurrentProjectName(savedName);
 
           setProjectNotice({
             kind: 'success',
             text: saveAs
-              ? `已另存工程文件「${fileHandle.name || defaultFileName}」`
-              : `已保存工程文件「${fileHandle.name || defaultFileName}」`,
+              ? `已另存工程文件「${savedName}」`
+              : `已保存工程文件「${savedName}」`,
           });
           return;
         } catch (err) {
@@ -2659,7 +2673,7 @@ export default function App() {
       );
       setIsSaveProjectOpen(true);
     },
-    [buildSerializedProjectJson, probe],
+    [buildSerializedProjectJson, currentProjectName, probe],
   );
 
   const handleSaveProjectDirectly = useCallback(
@@ -2673,7 +2687,17 @@ export default function App() {
   );
 
   const handleRestoreVideoFromProject = useCallback(
-    async (project: VoiceBlurProjectFile) => {
+    async (
+      project: VoiceBlurProjectFile,
+      projectFileName?: string,
+      fileHandle?: ProjectFileHandle | null,
+    ) => {
+      if (projectFileName !== undefined) {
+        setCurrentProjectName(projectFileName);
+      }
+      if (fileHandle !== undefined) {
+        savedProjectHandleRef.current = fileHandle;
+      }
       if (project.sourceVideo.isDemo) {
         await handleLoadDemo(project);
         return;
@@ -2691,7 +2715,7 @@ export default function App() {
       ) {
         setProbe(null);
         setVideoUrl(null);
-        resetProjectState();
+        resetProjectState({ preserveProjectName: true, preserveProjectHandle: true });
         setPendingProject(project);
         setPendingVideoLoadError(
           `工程文件中未包含可自动读取的服务端缓存路径，请根据下方记录的路径手动拖入${mediaNoun}。`,
@@ -2740,7 +2764,7 @@ export default function App() {
           );
         }
 
-        resetProjectState();
+        resetProjectState({ preserveProjectName: true, preserveProjectHandle: true });
         setLoadingMessage(`正在解析「${project.sourceVideo.fileName}」音频波形…`);
         const wave = await fetchServerWaveform(data.probe.fileId, data.videoUrl);
         const restoredProbe: VideoProbeInfo = {
@@ -2760,7 +2784,7 @@ export default function App() {
             : `无法自动读取${mediaNoun}文件，请根据下方提示路径手动拖入${mediaNoun}。`;
         setProbe(null);
         setVideoUrl(null);
-        resetProjectState();
+        resetProjectState({ preserveProjectName: true, preserveProjectHandle: true });
         setPendingProject(project);
         setPendingVideoLoadError(reason);
         setMediaError(null);
@@ -2776,7 +2800,7 @@ export default function App() {
   );
 
   const handleImportProjectFile = useCallback(
-    async (file: File) => {
+    async (file: File, fileHandle?: ProjectFileHandle | null) => {
       try {
         if (!isProjectFileName(file.name)) {
           throw new Error(
@@ -2806,13 +2830,15 @@ export default function App() {
           if (updatedProbe !== probe) {
             setProbe(updatedProbe);
           }
+          savedProjectHandleRef.current = fileHandle ?? null;
+          setCurrentProjectName(file.name);
           setPendingProject(null);
           setPendingVideoLoadError(null);
           applyProjectToLoadedVideo(project, updatedProbe);
           return;
         }
 
-        await handleRestoreVideoFromProject(project);
+        await handleRestoreVideoFromProject(project, file.name, fileHandle ?? null);
       } catch (err) {
         setProjectNotice({
           kind: 'error',
@@ -2822,6 +2848,47 @@ export default function App() {
     },
     [applyProjectToLoadedVideo, handleRestoreVideoFromProject, probe],
   );
+
+  const handleTriggerImportProject = useCallback(async () => {
+    type OpenPickerWindow = Window & {
+      showOpenFilePicker?: (options?: {
+        multiple?: boolean;
+        excludeAcceptAllOption?: boolean;
+        types?: Array<{
+          description?: string;
+          accept: Record<string, string[]>;
+        }>;
+      }) => Promise<ProjectFileHandle[]>;
+    };
+
+    const fsWindow = window as OpenPickerWindow;
+    if (typeof fsWindow.showOpenFilePicker === 'function') {
+      try {
+        // Call synchronously inside click gesture so we obtain a writable handle to overwrite on Ctrl+S.
+        const [handle] = await fsWindow.showOpenFilePicker({
+          multiple: false,
+          types: [
+            {
+              description: `声影局部模糊工程文件 (${PROJECT_FILE_EXTENSION})`,
+              accept: { 'application/octet-stream': [PROJECT_FILE_EXTENSION] },
+            },
+          ],
+        });
+        if (handle && typeof handle.getFile === 'function') {
+          const file = await handle.getFile();
+          await handleImportProjectFile(file, handle);
+          return;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Fallback to hidden <input type="file"> when blocked (e.g., cross-origin iframe).
+      }
+    }
+
+    projectInputRef.current?.click();
+  }, [handleImportProjectFile]);
 
   const handleDirectExport = useCallback(() => {
     if (!probe) return;
@@ -2962,11 +3029,12 @@ export default function App() {
 
       <TopBar
         probe={probe}
+        projectName={currentProjectName}
         regionCount={regions.filter((r) => r.mode !== 'bypass').length}
         exportCount={Math.max(1, exportSegments.length)}
         isSavingProject={isSavingProject}
         onReplaceVideo={() => replaceInputRef.current?.click()}
-        onImportProject={() => projectInputRef.current?.click()}
+        onImportProject={() => void handleTriggerImportProject()}
         onExportProject={() => void handleSaveProjectDirectly()}
         onSaveProjectAs={() => void handleSaveProjectAs()}
         onOpenExport={handleDirectExport}
@@ -2976,14 +3044,16 @@ export default function App() {
       {!probe || !videoUrl ? (
         <DropzoneView
           onFileSelected={(file) => void handleFileSelected(file)}
-          onImportProjectFile={(file) => void handleImportProjectFile(file)}
-          onTriggerImportProject={() => projectInputRef.current?.click()}
+          onImportProjectFile={(file, fileHandle) => void handleImportProjectFile(file, fileHandle)}
+          onTriggerImportProject={() => void handleTriggerImportProject()}
           onLoadDemo={() => void handleLoadDemo()}
           pendingProject={pendingProject}
           pendingVideoLoadError={pendingVideoLoadError}
           onCancelPendingProject={() => {
+            savedProjectHandleRef.current = null;
             setPendingProject(null);
             setPendingVideoLoadError(null);
+            setCurrentProjectName(null);
           }}
           isLoading={isLoadingMedia}
           loadingMessage={loadingMessage}

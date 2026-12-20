@@ -1,9 +1,11 @@
-import { Download, FilePlus2, FolderInput, FolderOpen, Save } from 'lucide-react';
+import { Download, FilePlus2, FileText, FolderInput, FolderOpen, Save } from 'lucide-react';
+import { formatProjectDisplayName } from '../lib/projectFile.ts';
 import { formatTimecode } from '../lib/timelineMath.ts';
 import type { VideoProbeInfo } from '../lib/types.ts';
 
 interface TopBarProps {
   probe: VideoProbeInfo | null;
+  projectName?: string | null;
   regionCount: number;
   exportCount?: number;
   isSavingProject?: boolean;
@@ -17,6 +19,7 @@ interface TopBarProps {
 
 export function TopBar({
   probe,
+  projectName = null,
   regionCount,
   exportCount = 1,
   isSavingProject = false,
@@ -28,6 +31,8 @@ export function TopBar({
   isExporting,
 }: TopBarProps) {
   const isAudioOnly = probe?.hasVideo === false;
+  const displayProjectName = formatProjectDisplayName(projectName);
+  const isUnnamedProject = displayProjectName === '未命名';
 
   return (
     <header className="h-14 px-6 border-b border-[#242934] bg-[#13161C] flex items-center justify-between gap-6 shrink-0">
@@ -42,7 +47,7 @@ export function TopBar({
       <div className="hidden lg:flex items-center gap-3 text-xs text-[#94A3B8] min-w-0">
         {probe ? (
           <>
-            <span className="text-[#E2E8F0] font-medium truncate max-w-[220px]" title={probe.fileName}>
+            <span className="text-[#E2E8F0] font-medium truncate max-w-[180px]" title={probe.fileName}>
               {probe.fileName}
             </span>
             <span aria-hidden="true">·</span>
@@ -84,8 +89,32 @@ export function TopBar({
         )}
       </div>
 
-      {/* Zone 3: Project Save/Load + Primary Export Action */}
+      {/* Zone 3: Project Name + Save/Load + Primary Export Action */}
       <div className="flex items-center gap-2 shrink-0">
+        {(probe || !isUnnamedProject) && (
+          <div
+            data-testid="current-project-name"
+            title={
+              isUnnamedProject
+                ? '当前工程：未命名（保存时请选择文件名，Ctrl+S）'
+                : `当前工程：${projectName || displayProjectName}（按 Ctrl+S 保存，Ctrl+Shift+S 另存为）`
+            }
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs max-w-[180px] min-w-0 ${
+              isUnnamedProject
+                ? 'border-dashed border-[#343C4D] bg-[#161921] text-[#94A3B8]'
+                : 'border-sky-500/35 bg-sky-500/10 text-sky-200'
+            }`}
+          >
+            <FileText
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isUnnamedProject ? 'text-[#64748B]' : 'text-sky-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="truncate font-medium">{displayProjectName}</span>
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onImportProject}

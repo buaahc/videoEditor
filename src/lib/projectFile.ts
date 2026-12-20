@@ -771,4 +771,47 @@ export function isSaveProjectAsShortcut(event: {
   return (event.key || '').toLowerCase() === 's';
 }
 
+/**
+ * Returns a clean display name for the active project (stripping trailing `.vbproj`),
+ * falling back to "未命名" when no project has been imported or saved yet.
+ */
+export function formatProjectDisplayName(rawName?: string | null): string {
+  const trimmed = (rawName ?? '').trim();
+  if (!trimmed) return '未命名';
+  const withoutExt = trimmed.replace(/\.vbproj$/i, '').trim();
+  return withoutExt || '未命名';
+}
+
+export interface ProjectFileHandle {
+  name?: string;
+  kind?: 'file' | 'directory';
+  getFile?: () => Promise<File>;
+  queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  createWritable: () => Promise<{
+    write: (data: Blob) => Promise<void>;
+    close: () => Promise<void>;
+  }>;
+}
+
+/**
+ * Ensures read/write permission on a FileSystemFileHandle before overwriting.
+ * Returns false if permission is explicitly denied or revoked.
+ */
+export async function ensureProjectFileWritePermission(
+  handle: ProjectFileHandle,
+): Promise<boolean> {
+  if (typeof handle.queryPermission === 'function') {
+    const status = await handle.queryPermission({ mode: 'readwrite' });
+    if (status === 'granted') return true;
+  }
+  if (typeof handle.requestPermission === 'function') {
+    const requested = await handle.requestPermission({ mode: 'readwrite' });
+    return requested === 'granted';
+  }
+  return true;
+}
+
+
+
 
