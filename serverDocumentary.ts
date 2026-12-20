@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { buildSegmentProcessedAudioArgs } from './src/lib/ffmpegBuilder.ts';
+import { FFMPEG_PATH, FFPROBE_PATH } from './serverMediaBinaries.ts';
 import {
   allocateCoverIntroToMotionShots,
   buildCoverIntroClipFfmpegArgs,
@@ -123,7 +124,7 @@ function cleanupStaleDocumentaryJobs(): void {
 
 async function probeDurationSeconds(filePath: string, fallback: number): Promise<number> {
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
+    const { stdout } = await execFileAsync(FFPROBE_PATH, [
       '-v',
       'quiet',
       '-print_format',
@@ -927,7 +928,7 @@ async function transcribeAudioForVoiceover(params: {
     const span = Math.min(chunkSec, Math.max(0.2, duration - start));
     const slicePath = path.join(workDir, `tts_src_${i}.mp3`);
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_PATH,
       [
         '-y',
         '-ss',
@@ -1035,7 +1036,7 @@ async function synthesizeAiVoiceoverTrack(params: {
 
   const outAudioPath = path.join(workDir, 'ai_voiceover.m4a');
   await execFileAsync(
-    'ffmpeg',
+    FFMPEG_PATH,
     [
       '-y',
       '-f',
@@ -1104,7 +1105,7 @@ export async function synthesizeSegmentAiVoiceoverTrack(params: {
     clipStart,
     clipEnd,
   });
-  await execFileAsync('ffmpeg', audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
+  await execFileAsync(FFMPEG_PATH, audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
 
   const originalDuration = await probeDurationSeconds(processedAudioPath, audioPlan.outputDuration);
   const effectiveClipStart = clipStart ?? 0;
@@ -1210,7 +1211,7 @@ export async function synthesizeClipAiVoicePreviewWav(params: {
       clipStart: win.start,
       clipEnd: win.end,
     });
-    await execFileAsync('ffmpeg', audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
+    await execFileAsync(FFMPEG_PATH, audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
 
     const sliceDur = await probeDurationSeconds(processedAudioPath, audioPlan.outputDuration);
 
@@ -1312,7 +1313,7 @@ async function runDocumentaryJob(params: {
       clipEnd,
     });
 
-    await execFileAsync('ffmpeg', audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
+    await execFileAsync(FFMPEG_PATH, audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
     if (job.cancelled) return;
 
     const originalAudioDuration = await probeDurationSeconds(
@@ -1415,7 +1416,7 @@ async function runDocumentaryJob(params: {
         const slicePath = path.join(job.workDir, `asr_slice_${i}.mp3`);
         const span = Math.max(0.2, w.end - w.start);
         await execFileAsync(
-          'ffmpeg',
+          FFMPEG_PATH,
           [
             '-y',
             '-ss',
@@ -1671,7 +1672,7 @@ async function runDocumentaryJob(params: {
               isFirstScene: shot.isFirstShot,
               monochrome: isMonochrome,
             });
-            await execFileAsync('ffmpeg', clipArgs, { maxBuffer: 10 * 1024 * 1024 });
+            await execFileAsync(FFMPEG_PATH, clipArgs, { maxBuffer: 10 * 1024 * 1024 });
             clipPaths[idx] = clipOut;
             renderedClips += 1;
             job.progressPct = 74 + Math.round((renderedClips / renderShots.length) * 20);
@@ -1697,7 +1698,7 @@ async function runDocumentaryJob(params: {
         aspectFit,
         duration: coverIntroDur,
       });
-      await execFileAsync('ffmpeg', coverClipArgs, { maxBuffer: 10 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_PATH, coverClipArgs, { maxBuffer: 10 * 1024 * 1024 });
       finalClipPaths.unshift(coverClipOut);
     }
 
@@ -1725,7 +1726,7 @@ async function runDocumentaryJob(params: {
       outputPath: outPath,
       coverImagePath: validCoverPath,
     });
-    await execFileAsync('ffmpeg', muxArgs, { maxBuffer: 10 * 1024 * 1024 });
+    await execFileAsync(FFMPEG_PATH, muxArgs, { maxBuffer: 10 * 1024 * 1024 });
     if (job.cancelled) {
       fs.rmSync(outPath, { force: true });
       return;
@@ -1946,13 +1947,13 @@ export async function generateSegmentVideoIntro(params: {
         clipStart: start,
         clipEnd: end,
       });
-      await execFileAsync('ffmpeg', audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_PATH, audioPlan.args, { maxBuffer: 10 * 1024 * 1024 });
       effectiveDuration = await probeDurationSeconds(processedM4a, audioPlan.outputDuration);
 
       if (effectiveDuration <= 900) {
         const compactMp3 = path.join(workDir, 'seg_audio.mp3');
         await execFileAsync(
-          'ffmpeg',
+          FFMPEG_PATH,
           ['-y', '-i', processedM4a, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '24k', compactMp3],
           { maxBuffer: 10 * 1024 * 1024 },
         );

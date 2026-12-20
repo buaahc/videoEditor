@@ -39,9 +39,13 @@ test('buildFfmpegArgs uses lossless -c:v copy when only muffle/beep/mute audio e
   const fcIdx = plan.args.indexOf('-filter_complex');
   assert.notEqual(fcIdx, -1);
   const fc = plan.args[fcIdx + 1];
-  assert.match(fc, /lowpass=f=\d+:p=2:enable='between\(t,4\.200,5\.800\)'/);
+  assert.match(fc, /asplit=2\[muf_dry\]\[muf_wet_0\]/);
+  assert.match(fc, /lowpass=f=\d+:p=2/);
+  assert.doesNotMatch(fc, /lowpass=[^,;]*enable=/);
+  assert.doesNotMatch(fc, /normalize=0/);
+  assert.match(fc, /between\(t,4\.200,5\.800\)/);
   assert.match(fc, /sine=frequency=1000/);
-  assert.match(fc, /amix=inputs=2:duration=first:normalize=0/);
+  assert.match(fc, /amix=inputs=2:duration=first,volume=2/);
 });
 
 test('buildFfmpegArgs builds trim+concat graph when cut regions exist alongside audio muffle', () => {
@@ -179,7 +183,10 @@ test('buildFfmpegArgs encodes audio-only MP3 to vertical 9:16 MP4 when muffle/be
   const fcIdx = plan.args.indexOf('-filter_complex');
   assert.notEqual(fcIdx, -1);
   const fc = plan.args[fcIdx + 1];
-  assert.match(fc, /lowpass=f=\d+:p=2:enable='between\(t,2\.000,3\.500\)'/);
+  assert.match(fc, /asplit=2\[muf_dry\]\[muf_wet_0\]/);
+  assert.match(fc, /lowpass=f=\d+:p=2/);
+  assert.match(fc, /between\(t,2\.000,3\.500\)/);
+  assert.doesNotMatch(fc, /lowpass=[^,;]*enable=/);
   assert.match(fc, /sine=frequency=1000/);
   assert.match(fc, /color=c=0x0F1115:s=1080x1920:r=30:d=15\.000/);
 });

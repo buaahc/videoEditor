@@ -8,6 +8,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { buildFfmpegArgs } from './src/lib/ffmpegBuilder.ts';
+import { FFMPEG_PATH, FFPROBE_PATH } from './serverMediaBinaries.ts';
 import {
   computeBatchOverallProgress,
   parseFfmpegProgressLine,
@@ -149,7 +150,7 @@ function cleanupStaleTranscribeChunkSets(): void {
 }
 
 async function probeAudioDuration(filePath: string): Promise<number> {
-  const { stdout } = await execFileAsync('ffprobe', [
+  const { stdout } = await execFileAsync(FFPROBE_PATH, [
     '-v',
     'quiet',
     '-print_format',
@@ -171,7 +172,7 @@ async function createTranscribeChunkSet(media: RegisteredMedia): Promise<Transcr
   const pattern = path.join(dirPath, 'chunk_%04d.mp3');
   try {
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_PATH,
       [
         '-y',
         '-i',
@@ -399,7 +400,7 @@ async function probeVideoFile(
   isDemo = false,
 ): Promise<VideoProbeInfo> {
   const stats = fs.statSync(filePath);
-  const { stdout } = await execFileAsync('ffprobe', [
+  const { stdout } = await execFileAsync(FFPROBE_PATH, [
     '-v',
     'quiet',
     '-print_format',
@@ -583,7 +584,7 @@ async function extractServerWaveformPeaks(
     const chunks: Buffer[] = [];
     let totalLen = 0;
     const child = spawn(
-      'ffmpeg',
+      FFMPEG_PATH,
       [
         '-v',
         'error',
@@ -1316,7 +1317,7 @@ async function startServer() {
       );
       const coverId = crypto.randomUUID();
       const coverPath = path.join(COVER_DIR, `${coverId}.png`);
-      await execFileAsync('ffmpeg', [
+      await execFileAsync(FFMPEG_PATH, [
         '-y',
         '-ss',
         safeTs.toFixed(3),
@@ -1464,7 +1465,7 @@ async function startServer() {
         voiceModeLabel,
       });
 
-      await execFileAsync('ffmpeg', plan.args, { maxBuffer: 10 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_PATH, plan.args, { maxBuffer: 10 * 1024 * 1024 });
       const stats = fs.statSync(outPath);
 
       exportRegistry.set(exportId, {
@@ -1610,7 +1611,7 @@ async function startServer() {
           voiceModeLabel,
         });
 
-        await execFileAsync('ffmpeg', plan.args, { maxBuffer: 10 * 1024 * 1024 });
+        await execFileAsync(FFMPEG_PATH, plan.args, { maxBuffer: 10 * 1024 * 1024 });
         const stats = fs.statSync(outPath);
 
         exportRegistry.set(exportId, {
@@ -1687,7 +1688,7 @@ async function startServer() {
         reject(new Error('导出已取消'));
         return;
       }
-      const child = spawn('ffmpeg', ['-progress', 'pipe:1', '-nostats', ...params.args], {
+      const child = spawn(FFMPEG_PATH, ['-progress', 'pipe:1', '-nostats', ...params.args], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       params.onChild(child);

@@ -151,6 +151,35 @@ function buildCoverOpeningOverlayChain(params: {
   ];
 }
 
+function buildIntervalGateExpr(intervals: ReadonlyArray<{ start: number; end: number }>): string {
+  return intervals.map((iv) => `between(t,${formatNum(iv.start)},${formatNum(iv.end)})`).join('+');
+}
+
+function subtractIntervals(
+  base: ReadonlyArray<{ start: number; end: number }>,
+  excluded: ReadonlyArray<{ start: number; end: number }>,
+): Array<{ start: number; end: number }> {
+  if (excluded.length === 0) return base.map((iv) => ({ ...iv }));
+  let current = base.map((iv) => ({ ...iv }));
+  for (const ex of excluded) {
+    const next: Array<{ start: number; end: number }> = [];
+    for (const iv of current) {
+      if (ex.end <= iv.start || ex.start >= iv.end) {
+        next.push(iv);
+      } else {
+        if (iv.start < ex.start) {
+          next.push({ start: iv.start, end: ex.start });
+        }
+        if (ex.end < iv.end) {
+          next.push({ start: ex.end, end: iv.end });
+        }
+      }
+    }
+    current = next;
+  }
+  return current.filter((iv) => iv.end - iv.start > 0.001);
+}
+
 function buildAudioFilterChain(
   inputLabel: string,
   outputLabel: string,
@@ -164,25 +193,76 @@ function buildAudioFilterChain(
   const steps: string[] = [];
   let currentLabel = inputLabel;
 
-  // 1. Apply muffle (cascaded lowpass + gentle level softening) strictly inside [start, end]
+  // 1. Apply muffle using asplit + ungated lowpass + volume gating + amix (compatible with FFmpeg 4.1+,
+  //    which lacks timeline `enable` on `lowpass` and `normalize=0` on `amix`).
   if (muffleRegions.length > 0) {
-    const muffleFilters: string[] = [];
+    const groupMap = new Map<
+      string,
+      { cutoff: number; cascade: boolean; rawIntervals: Array<{ start: number; end: number }> }
+    >();
     for (const r of muffleRegions) {
-      const { start, end } = clampRegion(r.start, r.end, duration);
-      const s = formatNum(start);
-      const e = formatNum(end);
+      const clamped = clampRegion(r.start, r.end, duration);
       const cutoff = intensityToCutoffHz(r.intensity);
-      muffleFilters.push(`lowpass=f=${cutoff}:p=2:enable='between(t,${s},${e})'`);
-      if (r.intensity >= 0.55) {
-        muffleFilters.push(
-          `lowpass=f=${Math.max(150, cutoff - 35)}:p=2:enable='between(t,${s},${e})'`,
-        );
+      const cascade = r.intensity >= 0.55;
+      const key = `${cutoff}:${cascade ? 1 : 0}`;
+      const existing = groupMap.get(key);
+      if (existing) {
+        existing.rawIntervals.push(clamped);
+      } else {
+        groupMap.set(key, { cutoff, cascade, rawIntervals: [clamped] });
       }
-      muffleFilters.push(`volume=volume=0.82:enable='between(t,${s},${e})'`);
     }
-    const nextLabel = muteRegions.length === 0 && beepRegions.length === 0 ? outputLabel : '[a_muffled]';
-    steps.push(`${currentLabel}${muffleFilters.join(',')}${nextLabel}`);
-    currentLabel = nextLabel;
+
+    // Sort strongest muffle (lowest cutoff) first so overlapping intervals never double-sum.
+    const sortedGroups = Array.from(groupMap.values()).sort((a, b) => a.cutoff - b.cutoff);
+    const claimedIntervals: Array<{ start: number; end: number }> = [];
+    const activeGroups: Array<{
+      cutoff: number;
+      cascade: boolean;
+      intervals: Array<{ start: number; end: number }>;
+    }> = [];
+
+    for (const grp of sortedGroups) {
+      const merged = mergeIntervals(grp.rawIntervals);
+      const trimmed = subtractIntervals(merged, claimedIntervals);
+      if (trimmed.length === 0) continue;
+      claimedIntervals.push(...trimmed);
+      activeGroups.push({ cutoff: grp.cutoff, cascade: grp.cascade, intervals: trimmed });
+    }
+
+    const allMuffleIntervals = mergeIntervals(claimedIntervals);
+    if (allMuffleIntervals.length > 0 && activeGroups.length > 0) {
+      const totalBranches = activeGroups.length + 1;
+      const splitLabels = [
+        '[muf_dry]',
+        ...activeGroups.map((_, idx) => `[muf_wet_${idx}]`),
+      ];
+      steps.push(`${currentLabel}asplit=${totalBranches}${splitLabels.join('')}`);
+
+      const allGate = buildIntervalGateExpr(allMuffleIntervals);
+      steps.push(`[muf_dry]volume=volume=0:enable='${allGate}'[muf_dry_g]`);
+
+      const mixInputs = ['[muf_dry_g]'];
+      activeGroups.forEach((grp, idx) => {
+        const filters = [`lowpass=f=${grp.cutoff}:p=2`];
+        if (grp.cascade) {
+          filters.push(`lowpass=f=${Math.max(150, grp.cutoff - 35)}:p=2`);
+        }
+        const gate = buildIntervalGateExpr(grp.intervals);
+        filters.push(`volume=volume=0.82`);
+        filters.push(`volume=volume=0:enable='not(${gate})'`);
+        steps.push(`[muf_wet_${idx}]${filters.join(',')}[muf_wet_g_${idx}]`);
+        mixInputs.push(`[muf_wet_g_${idx}]`);
+      });
+
+      const nextLabel =
+        muteRegions.length === 0 && beepRegions.length === 0 ? outputLabel : '[a_muffled]';
+      // amix averages across active branches; multiplying by totalBranches restores exact 1:1 level.
+      steps.push(
+        `${mixInputs.join('')}amix=inputs=${totalBranches}:duration=first,volume=${totalBranches}${nextLabel}`,
+      );
+      currentLabel = nextLabel;
+    }
   }
 
   // 2. Apply mute + beep silencing inside [start, end]
@@ -205,9 +285,7 @@ function buildAudioFilterChain(
     const mergedBeeps = mergeIntervals(
       beepRegions.map((r) => clampRegion(r.start, r.end, duration)),
     );
-    const gateExpr = mergedBeeps
-      .map((iv) => `between(t,${formatNum(iv.start)},${formatNum(iv.end)})`)
-      .join('+');
+    const gateExpr = buildIntervalGateExpr(mergedBeeps);
     const safeDuration = Math.max(0.1, roundTime(duration));
     steps.push(
       `sine=frequency=1000:sample_rate=44100:duration=${formatNum(safeDuration)}[beep_raw]`,
@@ -215,9 +293,8 @@ function buildAudioFilterChain(
     steps.push(
       `[beep_raw]aformat=channel_layouts=stereo,volume=0.26,volume=0:enable='not(${gateExpr})'[beep_gated]`,
     );
-    steps.push(
-      `${currentLabel}[beep_gated]amix=inputs=2:duration=first:normalize=0${outputLabel}`,
-    );
+    // Compatible with FFmpeg 4.1+: compensate amix's 2-input averaging via volume=2.
+    steps.push(`${currentLabel}[beep_gated]amix=inputs=2:duration=first,volume=2${outputLabel}`);
   }
 
   return steps.join(';');
