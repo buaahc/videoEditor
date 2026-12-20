@@ -34,6 +34,8 @@ import {
   encodeProjectFile,
   formatProjectVideoPath,
   isProjectFileName,
+  isSaveProjectAsShortcut,
+  isSaveProjectShortcut,
   PROJECT_FILE_EXTENSION,
   reconcileProjectForDuration,
   serializeProjectFile,
@@ -205,6 +207,14 @@ export default function App() {
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const pendingProjectRef = useRef<VoiceBlurProjectFile | null>(null);
+  const savedProjectHandleRef = useRef<{
+    name?: string;
+    createWritable: () => Promise<{
+      write: (data: Blob) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  } | null>(null);
+  const isSavingProjectRef = useRef(false);
 
   const [probe, setProbe] = useState<VideoProbeInfo | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -414,6 +424,7 @@ export default function App() {
     setIntroBusySegmentId(null);
     setIntroError(null);
     setIntroModalSegmentId(null);
+    savedProjectHandleRef.current = null;
   }, []);
 
   const rehydrateSegmentCovers = useCallback(async (segments: SplitSegmentInput[]) => {
@@ -2544,73 +2555,122 @@ export default function App() {
     });
   }, []);
 
-  const handleSaveProjectDirectly = useCallback(async () => {
-    if (!probe) return;
-    const defaultFileName = buildProjectFileName(probe.fileName);
+  const handleSaveProject = useCallback(
+    async (saveAs = false) => {
+      if (!probe || isSavingProjectRef.current) return;
+      const existingHandle = savedProjectHandleRef.current;
+      const defaultFileName =
+        existingHandle?.name || buildProjectFileName(probe.fileName);
 
-    type SavePickerWindow = Window & {
-      showSaveFilePicker?: (options?: {
-        suggestedName?: string;
-        types?: Array<{
-          description?: string;
-          accept: Record<string, string[]>;
-        }>;
-      }) => Promise<{
+      type SaveFileHandle = {
         name?: string;
         createWritable: () => Promise<{
           write: (data: Blob) => Promise<void>;
           close: () => Promise<void>;
         }>;
-      }>;
-    };
+      };
 
-    const fsWindow = window as SavePickerWindow;
-    if (typeof fsWindow.showSaveFilePicker === 'function') {
-      try {
-        // Call synchronously inside the click gesture so the native OS "Save As" dialog opens directly.
-        const fileHandle = await fsWindow.showSaveFilePicker({
-          suggestedName: defaultFileName,
-          types: [
-            {
-              description: `声影局部模糊工程文件 (${PROJECT_FILE_EXTENSION})`,
-              accept: { 'application/octet-stream': [PROJECT_FILE_EXTENSION] },
-            },
-          ],
-        });
+      type SavePickerWindow = Window & {
+        showSaveFilePicker?: (options?: {
+          suggestedName?: string;
+          types?: Array<{
+            description?: string;
+            accept: Record<string, string[]>;
+          }>;
+        }) => Promise<SaveFileHandle>;
+      };
 
+      if (!saveAs && existingHandle) {
+        isSavingProjectRef.current = true;
         setIsSavingProject(true);
-        const encodedContent = await buildSerializedProjectJson();
-        const writable = await fileHandle.createWritable();
-        await writable.write(new Blob([encodedContent], { type: 'application/octet-stream' }));
-        await writable.close();
+        try {
+          const encodedContent = await buildSerializedProjectJson();
+          const writable = await existingHandle.createWritable();
+          await writable.write(
+            new Blob([encodedContent], { type: 'application/octet-stream' }),
+          );
+          await writable.close();
 
-        setProjectNotice({
-          kind: 'success',
-          text: `已保存工程文件「${fileHandle.name || defaultFileName}」`,
-        });
-        return;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProjectNotice({
+            kind: 'success',
+            text: `已保存工程文件「${existingHandle.name || defaultFileName}」`,
+          });
           return;
+        } catch {
+          // Handle may have been moved, deleted, or revoked; clear and fall through to picker
+          savedProjectHandleRef.current = null;
+        } finally {
+          isSavingProjectRef.current = false;
+          setIsSavingProject(false);
         }
-        const inIframe = window.self !== window.top;
-        setSaveFallbackReason(
-          inIframe
-            ? '当前处于嵌入式预览框中，Chrome/Edge 浏览器安全策略会禁止跨源内嵌页面直接弹出系统「另存为」路径对话框。请点击下方「在独立标签页打开」即可像导入工程一样直接弹出系统保存路径窗口，或直接在此修改名称后下载保存。'
-            : '当前浏览器暂未允许直接弹出系统「另存为」路径对话框；您可以直接在此修改工程名称后下载保存（或在浏览器设置中开启「下载前询问每个文件的保存位置」）。',
-        );
-        setIsSaveProjectOpen(true);
-        return;
-      } finally {
-        setIsSavingProject(false);
       }
-    }
 
-    setSaveFallbackReason(
-      '当前浏览器暂不支持直接唤起系统「另存为」对话框；您可以在此修改工程名称后下载保存（可在浏览器设置中开启「下载前询问每个文件的保存位置」以每次选择目录）。',
-    );
-    setIsSaveProjectOpen(true);
-  }, [buildSerializedProjectJson, probe]);
+      const fsWindow = window as SavePickerWindow;
+      if (typeof fsWindow.showSaveFilePicker === 'function') {
+        isSavingProjectRef.current = true;
+        try {
+          // Call synchronously inside the click/shortcut gesture so the native OS "Save As" dialog opens directly.
+          const fileHandle = await fsWindow.showSaveFilePicker({
+            suggestedName: defaultFileName,
+            types: [
+              {
+                description: `声影局部模糊工程文件 (${PROJECT_FILE_EXTENSION})`,
+                accept: { 'application/octet-stream': [PROJECT_FILE_EXTENSION] },
+              },
+            ],
+          });
+
+          setIsSavingProject(true);
+          const encodedContent = await buildSerializedProjectJson();
+          const writable = await fileHandle.createWritable();
+          await writable.write(
+            new Blob([encodedContent], { type: 'application/octet-stream' }),
+          );
+          await writable.close();
+          savedProjectHandleRef.current = fileHandle;
+
+          setProjectNotice({
+            kind: 'success',
+            text: saveAs
+              ? `已另存工程文件「${fileHandle.name || defaultFileName}」`
+              : `已保存工程文件「${fileHandle.name || defaultFileName}」`,
+          });
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          const inIframe = window.self !== window.top;
+          setSaveFallbackReason(
+            inIframe
+              ? '当前处于嵌入式预览框中，Chrome/Edge 浏览器安全策略会禁止跨源内嵌页面直接弹出系统「另存为」路径对话框。请点击下方「在独立标签页打开」即可像导入工程一样直接弹出系统保存路径窗口，或直接在此修改名称后下载保存。'
+              : '当前浏览器暂未允许直接弹出系统「另存为」路径对话框；您可以直接在此修改工程名称后下载保存（或在浏览器设置中开启「下载前询问每个文件的保存位置」）。',
+          );
+          setIsSaveProjectOpen(true);
+          return;
+        } finally {
+          isSavingProjectRef.current = false;
+          setIsSavingProject(false);
+        }
+      }
+
+      setSaveFallbackReason(
+        '当前浏览器暂不支持直接唤起系统「另存为」对话框；您可以在此修改工程名称后下载保存（可在浏览器设置中开启「下载前询问每个文件的保存位置」以每次选择目录）。',
+      );
+      setIsSaveProjectOpen(true);
+    },
+    [buildSerializedProjectJson, probe],
+  );
+
+  const handleSaveProjectDirectly = useCallback(
+    () => handleSaveProject(false),
+    [handleSaveProject],
+  );
+
+  const handleSaveProjectAs = useCallback(
+    () => handleSaveProject(true),
+    [handleSaveProject],
+  );
 
   const handleRestoreVideoFromProject = useCallback(
     async (project: VoiceBlurProjectFile) => {
@@ -2820,6 +2880,17 @@ export default function App() {
   useEffect(() => {
     if (!probe) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isSaveProjectAsShortcut(e)) {
+        e.preventDefault();
+        void handleSaveProjectAs();
+        return;
+      }
+      if (isSaveProjectShortcut(e)) {
+        e.preventDefault();
+        void handleSaveProjectDirectly();
+        return;
+      }
+
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -2848,6 +2919,8 @@ export default function App() {
   }, [
     activeSlot,
     handleDeleteRegion,
+    handleSaveProjectAs,
+    handleSaveProjectDirectly,
     handleSetSlotInPoint,
     handleSetSlotOutPoint,
     probe,
@@ -2895,6 +2968,7 @@ export default function App() {
         onReplaceVideo={() => replaceInputRef.current?.click()}
         onImportProject={() => projectInputRef.current?.click()}
         onExportProject={() => void handleSaveProjectDirectly()}
+        onSaveProjectAs={() => void handleSaveProjectAs()}
         onOpenExport={handleDirectExport}
         isExporting={isExporting}
       />

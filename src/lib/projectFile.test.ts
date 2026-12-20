@@ -7,6 +7,8 @@ import {
   encodeProjectFile,
   formatProjectVideoPath,
   isProjectFileName,
+  isSaveProjectAsShortcut,
+  isSaveProjectShortcut,
   normalizeProjectFileName,
   parseProjectFile,
   PROJECT_ENVELOPE_MAGIC,
@@ -366,4 +368,67 @@ test('segment videoIntro survives .vbproj encode/decode and duration reconciliat
     '第一段交代事实背景。\n\n第二段给出克制理性的思考。',
   );
 });
+
+test('isSaveProjectShortcut matches Ctrl+S and Cmd+S while ignoring extra modifiers or other keys', () => {
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, code: 'KeyS', key: 's' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, code: 'KeyS', key: 'S' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 's' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, code: 'KeyS', key: 'S' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: true, metaKey: false, altKey: true, shiftKey: false, code: 'KeyS', key: 's' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, code: 'KeyS', key: 's' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, code: 'KeyA', key: 'a' }),
+    false,
+  );
+});
+
+test('isSaveProjectAsShortcut matches Ctrl+Shift+S and Cmd+Shift+S only', () => {
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, code: 'KeyS', key: 'S' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: false, metaKey: true, altKey: false, shiftKey: true, code: 'KeyS', key: 's' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'S' }),
+    true,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, code: 'KeyS', key: 's' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: true, shiftKey: true, code: 'KeyS', key: 'S' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: false, metaKey: false, altKey: false, shiftKey: true, code: 'KeyS', key: 'S' }),
+    false,
+  );
+  assert.equal(
+    isSaveProjectAsShortcut({ ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, code: 'KeyA', key: 'A' }),
+    false,
+  );
+});
+
 

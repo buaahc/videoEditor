@@ -736,3 +736,39 @@ export function reconcileProjectForDuration(
     durationMismatch,
   };
 }
+
+/**
+ * Matches Ctrl+S (Windows/Linux) or Cmd+S (macOS) without Alt/Shift modifiers.
+ */
+export function isSaveProjectShortcut(event: {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  code?: string;
+  key?: string;
+}): boolean {
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (event.altKey || event.shiftKey) return false;
+  if (event.code === 'KeyS') return true;
+  return (event.key || '').toLowerCase() === 's';
+}
+
+/**
+ * Matches Ctrl+Shift+S (Windows/Linux) or Cmd+Shift+S (macOS) without Alt.
+ */
+export function isSaveProjectAsShortcut(event: {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  code?: string;
+  key?: string;
+}): boolean {
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (event.altKey || !event.shiftKey) return false;
+  if (event.code === 'KeyS') return true;
+  return (event.key || '').toLowerCase() === 's';
+}
+
+

@@ -1,4 +1,4 @@
-import { Download, FolderInput, FolderOpen, Save } from 'lucide-react';
+import { Download, FilePlus2, FolderInput, FolderOpen, Save } from 'lucide-react';
 import { formatTimecode } from '../lib/timelineMath.ts';
 import type { VideoProbeInfo } from '../lib/types.ts';
 
@@ -10,6 +10,7 @@ interface TopBarProps {
   onReplaceVideo: () => void;
   onImportProject: () => void;
   onExportProject: () => void;
+  onSaveProjectAs?: () => void;
   onOpenExport: () => void;
   isExporting: boolean;
 }
@@ -22,6 +23,7 @@ export function TopBar({
   onReplaceVideo,
   onImportProject,
   onExportProject,
+  onSaveProjectAs,
   onOpenExport,
   isExporting,
 }: TopBarProps) {
@@ -95,16 +97,31 @@ export function TopBar({
         </button>
 
         {probe && (
-          <button
-            type="button"
-            onClick={onExportProject}
-            disabled={isSavingProject}
-            title="将当前全部语音标记、分段与封面设置保存为工程文件"
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#2C3342] bg-[#1A1F29] text-[#E2E8F0] hover:bg-[#232A38] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-            {isSavingProject ? '正在保存…' : '保存工程'}
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={onExportProject}
+              disabled={isSavingProject}
+              title="将当前全部语音标记、分段与封面设置保存为工程文件（Ctrl+S / Cmd+S）"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#2C3342] bg-[#1A1F29] text-[#E2E8F0] hover:bg-[#232A38] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+              {isSavingProject ? '正在保存…' : '保存工程'}
+            </button>
+
+            {onSaveProjectAs && (
+              <button
+                type="button"
+                onClick={onSaveProjectAs}
+                disabled={isSavingProject}
+                title="将当前工程另存为新文件或重新选择保存路径（Ctrl+Shift+S / Cmd+Shift+S）"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#2C3342] bg-[#1A1F29] text-[#E2E8F0] hover:bg-[#232A38] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FilePlus2 className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                另存为
+              </button>
+            )}
+          </>
         )}
 
         <button
